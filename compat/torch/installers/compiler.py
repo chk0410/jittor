@@ -615,6 +615,11 @@ def install(ctx):
     # (the eager fn already runs), and is_scripting/is_tracing report False.
     import types as _types2
     import typing as _typing
+    # Native Torch's type alias must name this active frontend's Tensor.
+    _prims_common = _types2.ModuleType("torch._prims_common")
+    _prims_common.TensorLikeType = g.Tensor
+    _modules["torch._prims_common"] = _prims_common
+    g._prims_common = _prims_common
     _compiler = getattr(g, "compiler", None) or _types2.ModuleType("torch.compiler")
     _cid = _api_cid
     _compiler.is_compiling = _api_compiler_is_compiling
