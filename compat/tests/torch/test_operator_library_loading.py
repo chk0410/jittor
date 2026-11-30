@@ -27,13 +27,18 @@ class TestOperatorLibraryLoading(unittest.TestCase):
     def test_existing_real_provider_is_preserved(self):
         from jittor.compat.torch.library import _OpsDispatcher
         class Provider:
+            def __init__(self):
+                self.loaded_libraries = set()
             def load_library(self, path):
                 self.path = path
+                self.loaded_libraries.add(path)
                 return self
         provider=Provider()
         dispatcher=_OpsDispatcher(provider)
         self.assertIs(dispatcher.load_library('provider-owned-path'),provider)
         self.assertEqual(provider.path,'provider-owned-path')
+        self.assertIs(dispatcher.loaded_libraries,provider.loaded_libraries)
+        self.assertEqual(dispatcher.loaded_libraries,{'provider-owned-path'})
 
     def test_unknown_namespace_still_has_normal_dispatch_behavior(self):
         with self.assertRaises(AttributeError):

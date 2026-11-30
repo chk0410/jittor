@@ -317,7 +317,8 @@ class _OpsDispatcher:
     def __init__(self, base):
         object.__setattr__(self, "_base", base)
         object.__setattr__(self, "_namespaces", {})
-        object.__setattr__(self, "loaded_libraries", set())
+        inherited = getattr(base, "loaded_libraries", None) if base is not None else None
+        object.__setattr__(self, "loaded_libraries", inherited if isinstance(inherited, set) else set())
 
     def load_library(self, path):
         """Refuse native Torch dispatcher ABI libraries without claiming a load.
