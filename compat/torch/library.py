@@ -9,6 +9,7 @@ from __future__ import absolute_import
 import collections
 import enum
 import inspect
+import os
 import types
 import typing
 from typing import Any, Optional, Tuple, cast
@@ -316,6 +317,21 @@ class _OpsDispatcher:
     def __init__(self, base):
         object.__setattr__(self, "_base", base)
         object.__setattr__(self, "_namespaces", {})
+        object.__setattr__(self, "loaded_libraries", set())
+
+    def load_library(self, path):
+        """Refuse native Torch dispatcher ABI libraries without claiming a load.
+
+        Jittor's registration namespace is not libtorch's C++ dispatcher.
+        Downstream optional-extension loaders catch OSError, retain their
+        actual unavailable state, and reject real native-op consumers later.
+        """
+        filename = os.path.realpath(os.fspath(path))
+        if not os.path.isfile(filename):
+            raise OSError("operator library does not exist: " + filename)
+        raise OSError(
+            "native Torch dispatcher libraries cannot be loaded by the Jittor "
+            "operator dispatcher: " + filename)
 
     def get_or_create(self, namespace, name):
         with InstallTransaction._lock:
@@ -527,7 +543,7 @@ register_kernel = impl
 def install_torch_library(torch_module, modules):
     """Publish stable API objects and the installation-owned dispatcher."""
     from .context import get_install_context
-    from .fidelity import Fidelity, register_api_bindings
+    from .fidelity import Fidelity, register_api_bindings, register_fidelity
     from ..stub_policy import record_unimplemented
     ctx = get_install_context(torch_module)
     record_unimplemented("torch.library.opcheck", _OPCHECK_EFFECT, _OPCHECK_HINT)
@@ -553,6 +569,10 @@ def install_torch_library(torch_module, modules):
     torch_module.library = library_module
     torch_module._ops = ops_module
     torch_module.ops = state["dispatcher"]
+    register_fidelity("torch.ops.load_library", _OpsDispatcher.load_library,
+                          Fidelity.UNIMPLEMENTED,
+                          "Native libtorch dispatcher ABI libraries raise OSError; "
+                          "no loaded-library or operator capability is fabricated.")
     torch_module.Tag = Tag
     torch_c = modules.get("torch._C")
     if torch_c is not None:
