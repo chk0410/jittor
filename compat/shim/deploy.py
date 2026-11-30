@@ -143,8 +143,10 @@ def _stub_python_files(stubs):
         raise RuntimeError("stubs directory contains no Python packages: %s" % stubs)
 
 
-def _plan(target, resource_root=None):
+def _plan(target, resource_root=None, include_optional_stubs=True):
     """Return list of (src, dst) copy operations."""
+    if type(include_optional_stubs) is not bool:
+        raise TypeError("include_optional_stubs must be bool")
     target = _normalise_target(target)
     root = os.fspath(resource_root or resources_root())
     torch_init = _required_source_file(
@@ -154,9 +156,10 @@ def _plan(target, resource_root=None):
         torch_init,
         _destination(target, "torch", "__init__.py"),
     )]
-    stubs = os.path.join(root, "stubs")
-    for source, parts in _stub_python_files(stubs):
-        ops.append((source, _destination(target, *parts)))
+    if include_optional_stubs:
+        stubs = os.path.join(root, "stubs")
+        for source, parts in _stub_python_files(stubs):
+            ops.append((source, _destination(target, *parts)))
     meta = _required_source_file(
         os.path.join(root, "torch_dist_info", "METADATA"), "torch metadata"
     )
@@ -177,24 +180,25 @@ def _plan(target, resource_root=None):
         top_level,
         _destination(target, version_dir, "top_level.txt"),
     ))
-    flash_root = os.path.join(root, "flash_attn_dist_info")
-    flash_meta = _required_source_file(
-        os.path.join(flash_root, "METADATA"), "flash-attn metadata")
-    flash_top_level = _required_source_file(
-        os.path.join(flash_root, "top_level.txt"),
-        "flash-attn top-level metadata",
-    )
-    flash_version_dir = "flash_attn-%s.dist-info" % _safe_component(
-        _metadata_version(flash_meta, "flash-attn metadata"), "version"
-    )
-    ops.append((
-        flash_meta,
-        _destination(target, flash_version_dir, "METADATA"),
-    ))
-    ops.append((
-        flash_top_level,
-        _destination(target, flash_version_dir, "top_level.txt"),
-    ))
+    if include_optional_stubs:
+        flash_root = os.path.join(root, "flash_attn_dist_info")
+        flash_meta = _required_source_file(
+            os.path.join(flash_root, "METADATA"), "flash-attn metadata")
+        flash_top_level = _required_source_file(
+            os.path.join(flash_root, "top_level.txt"),
+            "flash-attn top-level metadata",
+        )
+        flash_version_dir = "flash_attn-%s.dist-info" % _safe_component(
+            _metadata_version(flash_meta, "flash-attn metadata"), "version"
+        )
+        ops.append((
+            flash_meta,
+            _destination(target, flash_version_dir, "METADATA"),
+        ))
+        ops.append((
+            flash_top_level,
+            _destination(target, flash_version_dir, "top_level.txt"),
+        ))
 
     destinations = [destination for _source, destination in ops]
     if len(destinations) != len(set(destinations)):
@@ -259,10 +263,11 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def check_details(target=None, resource_root=None):
+def check_details(target=None, resource_root=None, *, include_optional_stubs=True):
     """Return ``(target, [(kind, path), ...])`` for deployment differences."""
     target = _normalise_target(target or _default_site_packages())
-    plan = _plan(target, resource_root=resource_root)
+    plan = _plan(target, resource_root=resource_root,
+                        include_optional_stubs=include_optional_stubs)
     expected = {destination: source for source, destination in plan}
     problems = []
 
@@ -283,11 +288,12 @@ def _reported_path(requested_target, normalised_target, path):
     return os.path.join(os.fspath(requested_target), relative)
 
 
-def deploy(target=None, resource_root=None):
+def deploy(target=None, resource_root=None, *, include_optional_stubs=True):
     requested_target = target or _default_site_packages()
     normalised_target = _normalise_target(requested_target)
     done = []
-    plan = _plan(normalised_target, resource_root=resource_root)
+    plan = _plan(normalised_target, resource_root=resource_root,
+                 include_optional_stubs=include_optional_stubs)
     for src, dst in plan:
         _ensure_safe_parent(normalised_target, dst)
         _ensure_distinct_files(src, dst)
@@ -299,11 +305,12 @@ def deploy(target=None, resource_root=None):
     return requested_target, done
 
 
-def check(target=None, resource_root=None):
+def check(target=None, resource_root=None, *, include_optional_stubs=True):
     """Return the historical ``(target, problem_paths)`` result shape."""
     requested_target = target or _default_site_packages()
     normalised_target, problems = check_details(
-        requested_target, resource_root=resource_root
+        requested_target, resource_root=resource_root,
+        include_optional_stubs=include_optional_stubs
     )
     return requested_target, [
         _reported_path(requested_target, normalised_target, path)
