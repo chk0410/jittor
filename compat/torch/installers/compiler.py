@@ -11,6 +11,7 @@ from ..jit_helpers import (
     reject_script_if_tracing_compilation,
     script_if_tracing as _api_jit_script_if_tracing,
 )
+from ..jit_overloads import OverloadRegistry, qualified_name
 from ..library import install_torch_library
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
@@ -90,12 +91,14 @@ def script(obj=None, **kwargs):
     if obj is None:
         return lambda value: script(value, **kwargs)
     reject_script_if_tracing_compilation(obj)
+    _compiler_context().state["jit_overloads"].reject_compilation(obj)
     return obj
 
 
 def trace(func=None, example_inputs=None, *args, **kwargs):
     """Expose eager tracing behavior as a stable module-level object."""
     reject_script_if_tracing_compilation(func)
+    _compiler_context().state["jit_overloads"].reject_compilation(func)
     from ...stub_policy import degraded, unimplemented
     if kwargs.get("check_trace"):
         unimplemented(
@@ -733,6 +736,15 @@ def install(ctx):
     _modules["torch._opaque_base"] = _opaque_base
     g._opaque_base = _opaque_base
     _jit = _types2.SimpleNamespace()
+    overloads = ctx.state.setdefault("jit_overloads", OverloadRegistry())
+    _jit._overload = overloads.function
+    _jit._overload_method = overloads.method
+    internal = ctx.registry.ensure("torch._jit_internal")
+    internal._qualified_name = qualified_name
+    internal._get_fn_overloads = overloads.get_functions
+    internal._clear_fn_overloads = overloads.clear_functions
+    internal._get_overloaded_methods = overloads.get_methods
+    g._jit_internal = internal
 
 
     _jit.script = script
