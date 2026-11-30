@@ -93,3 +93,12 @@ def test_compilation_does_not_claim_eager_identity_as_a_script_artifact():
         compiled = torch.jit.script(Declared())
         assert compiled.forward__0(torch.tensor([1.0, 2.0])).tolist() == [2.0, 4.0]
         assert compiled.forward__1([torch.tensor([1.0, 2.0])]).tolist() == [2.0, 3.0]
+
+
+def test_inherited_overloads_keep_eager_behavior_and_cannot_fake_a_script():
+    class Inherited(Declared):
+        pass
+    assert Inherited()(torch.tensor([2.0])).tolist() == [4.0]
+    if hasattr(torch, '_torch_compat_install_context'):
+        with pytest.raises(NotImplementedError, match='overload declarations'):
+            torch.jit.script(Inherited())

@@ -92,8 +92,7 @@ class OverloadRegistry:
         function = getattr(obj, '__func__', obj)
         if inspect.isfunction(function) and qualified_name(function) in self.functions:
             raise NotImplementedError('TorchScript compilation of overload declarations is not supported')
-        cls = type(obj)
-        for name in dir(cls):
-            method = getattr(cls, name, None)
-            if inspect.isfunction(method) and self.methods.get(qualified_name(method), {}).get(cls.__name__):
-                raise NotImplementedError('TorchScript compilation of overload declarations is not supported')
+        for cls in type(obj).__mro__:
+            for method in vars(cls).values():
+                if inspect.isfunction(method) and self.methods.get(qualified_name(method), {}).get(cls.__name__):
+                    raise NotImplementedError('TorchScript compilation of overload declarations is not supported')
