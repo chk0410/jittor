@@ -326,6 +326,13 @@ class _OpsDispatcher:
         Downstream optional-extension loaders catch OSError, retain their
         actual unavailable state, and reject real native-op consumers later.
         """
+        # Preserve an existing real provider, as in upstream c846d1086.
+        # Refusal is specific to the Jittor dispatcher without such a loader.
+        base = object.__getattribute__(self, "_base")
+        if base is not None:
+            loader = getattr(base, "load_library", None)
+            if loader is not None:
+                return loader(path)
         filename = os.path.realpath(os.fspath(path))
         if not os.path.isfile(filename):
             raise OSError("operator library does not exist: " + filename)

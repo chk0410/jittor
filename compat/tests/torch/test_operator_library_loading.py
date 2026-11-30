@@ -24,6 +24,17 @@ class TestOperatorLibraryLoading(unittest.TestCase):
     def test_path_type_errors_are_not_hidden(self):
         with self.assertRaises(TypeError):torch.ops.load_library(object())
 
+    def test_existing_real_provider_is_preserved(self):
+        from jittor.compat.torch.library import _OpsDispatcher
+        class Provider:
+            def load_library(self, path):
+                self.path = path
+                return self
+        provider=Provider()
+        dispatcher=_OpsDispatcher(provider)
+        self.assertIs(dispatcher.load_library('provider-owned-path'),provider)
+        self.assertEqual(provider.path,'provider-owned-path')
+
     def test_unknown_namespace_still_has_normal_dispatch_behavior(self):
         with self.assertRaises(AttributeError):
             torch.ops.not_registered.some_operator()
