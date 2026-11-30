@@ -2,6 +2,7 @@
 
 from .api import (
     CUDAGraph,
+    DisableTorchFunctionSubclass,
     CUDAPluggableAllocator,
     CudaRuntimeState,
     EXPECTED,
@@ -322,6 +323,7 @@ def _install_cuda(g, registry=None):
 
     if "torch._C" not in _modules:
         c_mod = _types.ModuleType("torch._C")
+        c_mod.DisableTorchFunctionSubclass = DisableTorchFunctionSubclass
         c_mod._TensorMeta = type(getattr(g, "Tensor", jt.Var))
         c_mod._get_tracing_state = _api_c_mod__get_tracing_state
         c_mod._log_api_usage_once = _api_c_mod__log_api_usage_once

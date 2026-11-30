@@ -983,6 +983,36 @@ class TorchFunctionMode:
         return func(*args, **(kwargs or {}))
 
 
+#: Per-thread nesting of disabled subclass overrides.
+_TORCH_FUNCTION_STATE = threading.local()
+
+
+class DisableTorchFunctionSubclass:
+    """Temporarily suppress subclass __torch_function__ overrides."""
+
+    def __enter__(self):
+        state = _TORCH_FUNCTION_STATE
+        state.depth = getattr(state, "depth", 0) + 1
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        _TORCH_FUNCTION_STATE.depth -= 1
+
+
+def _torch_function_override(tp):
+    """The `__torch_function__` that dispatch should call for `tp`, or None.
+
+    None for plain Vars, while dispatch is disabled on this thread, and for
+    a type whose hook is `torch._C._disabled_torch_function_impl`: torch
+    treats such a type (`nn.Parameter` is one) as having no override.
+    """
+    if tp is jt.Var or getattr(_TORCH_FUNCTION_STATE, "depth", 0):
+        return None
+    override = getattr(tp, "__torch_function__", None)
+    if override is None or override is _api_c_mod__disabled_torch_function_impl:
+        return None
+    return override
+
+
 def _has_torch_function(*relevant_args):
     """Truthfully report whether any argument overrides __torch_function__.
 
@@ -993,22 +1023,32 @@ def _has_torch_function(*relevant_args):
     for group in relevant_args:
         items = group if isinstance(group, (tuple, list, set)) else (group,)
         for item in items:
-            tp = type(item)
-            if tp is jt.Var:
-                continue
-            if getattr(tp, "__torch_function__", None) is not None:
+            if _torch_function_override(type(item)) is not None:
                 return True
     return False
 
 
 def _handle_torch_function(public_api, relevant_args, *args, **kwargs):
-    for item in (relevant_args or ()):
-        override = getattr(type(item), "__torch_function__", None)
-        if override is None or type(item) is jt.Var:
+    overloaded = []
+    types_seen = set()
+    for item in relevant_args:
+        tp = type(item)
+        if tp in types_seen or _torch_function_override(tp) is None:
             continue
-        types_tuple = tuple(type(a) for a in relevant_args)
-        return override(public_api, types_tuple, args, kwargs)
-    return public_api(*args, **kwargs)
+        types_seen.add(tp)
+        position = len(overloaded)
+        for index, previous in enumerate(overloaded):
+            if issubclass(tp, type(previous)):
+                position = index
+                break
+        overloaded.insert(position, item)
+    types = tuple(type(item) for item in overloaded)
+    for item in overloaded:
+        result = type(item).__torch_function__(public_api, types, args, kwargs)
+        if result is not NotImplemented:
+            return result
+    raise TypeError("no implementation found for %r on types that implement __torch_function__: %r"
+                    % (public_api, list(types)))
 
 
 def _parse_to(*args, **kwargs):
