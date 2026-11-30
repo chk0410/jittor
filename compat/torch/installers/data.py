@@ -10,6 +10,7 @@ import concurrent.futures as _futures_data
 import itertools as _itertools_data
 import numbers as _numbers_data
 import threading as _threading_data
+from typing import Generic as _Generic_data, Iterable as _Iterable_data, TypeVar as _TypeVar_data
 
 import jittor as jt
 
@@ -53,14 +54,17 @@ def _install_torchdata_stateful_dataloader(g, registry=None):
     setattr(torchdata, "stateful_dataloader", stateful)
 
 
-class _TorchDataset:
+_T_co_data = _TypeVar_data("_T_co", covariant=True)
+
+
+class _TorchDataset(_Generic_data[_T_co_data]):
     def __getitem__(self, i):
         raise NotImplementedError
     def __add__(self, other):
         return _ConcatDataset([self, other])
 
 
-class _IterableDataset(_TorchDataset):
+class _IterableDataset(_TorchDataset[_T_co_data], _Iterable_data[_T_co_data]):
     def __iter__(self):
         raise NotImplementedError
 
@@ -117,7 +121,7 @@ def _tensor_dataset_batch(loader, batch_indices):
     return result
 
 
-class _ConcatDataset(_TorchDataset):
+class _ConcatDataset(_TorchDataset[_T_co_data]):
     def __init__(self, datasets):
         self.datasets = list(datasets)
         self.cumulative_sizes = []
@@ -134,7 +138,7 @@ class _ConcatDataset(_TorchDataset):
         return self.datasets[dataset_idx][idx - prev]
 
 
-class _Subset(_TorchDataset):
+class _Subset(_TorchDataset[_T_co_data]):
     def __init__(self, dataset, indices):
         self.dataset = dataset
         self.indices = list(indices)
