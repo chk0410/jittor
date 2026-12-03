@@ -100,12 +100,13 @@ work must still report failure. New-work tracking starts at the first loss and
 is not cleared by repeated errors from another device. This is an exit-diagnostic
 deduplication policy, not proof of fault origin.
 
-## Explicit successful-submission windows
+## Explicit submission observation windows
 
 `jt.introspection.diagnostics.capture_launches(backend, device=0, capacity=4096)`
 provides bounded observation separate from the candidate ring. Its current hooks
 are successful CPU executor returns and ACL `BaseOpRunner.launch` calls whose SDK
-submission returns `ACL_SUCCESS`. **SDK acceptance is neither device completion
+submission returns `ACL_SUCCESS`, plus actual `rtKernelLaunch` returns (success
+and failure) inside framework-owned AscendC generated libraries. **SDK acceptance is neither device completion
 nor numerical correctness.** Existing candidate records may precede dispatch and
 cannot substitute for successful-submission events.
 
@@ -124,30 +125,49 @@ child-process execution. Nested or overlapping windows are rejected; only the
 opening thread may close one. Closing does not drain
 pending work: put the existing observation boundary inside the window. Each
 window has a token unique within that process lifetime. `start_seq` and `end_seq`
-belong to an independent successful-event counter: they cannot be compared with
+belong to an independent observation-event counter: they cannot be compared with
 or mapped one-to-one to the old pre-dispatch history sequence. Use the same
 process, capture ID, backend/device and this window's own `start_seq` to establish
-freshness. Successful events have monotonic sequence numbers,
+freshness. Observed events have monotonic sequence numbers,
 actual device/stream, thread, operator and native source metadata. `op_id` and
 `fused_members[].id` are registered operator-type IDs (`Op::type_id()`), not unique
 graph-node identities; repeated IDs among fused members are valid. Use the capture
 sequence, thread/stream and source metadata to distinguish events. Retained values
-never own graph nodes or Python objects. ACL device identity comes from
+never own graph nodes or Python objects. Ordinary runner ACL device identity comes from
 `aclrtGetDevice` after successful submission. A failed query marks evidence
-incomplete without changing the computation.
+incomplete without changing the computation. AscendC instead reads the framework's
+existing stream ownership table, with no additional SDK query or initialization.
 
 Capacity is 1–65536 events. Overflow retains the earliest records and counts
 `dropped`. Each event retains up to 64 fused members with their original sources.
 Missing sources, truncated paths/names/members, known unobserved paths and failed
 device queries are explicit. `require_complete()` rejects empty or incomplete
-windows and returns a detached report. It only checks the instrumentation scope
+windows and returns a detached report. Raw `complete=true` only means no known loss
+or failure; an empty window can also be complete. Acceptance must use
+`require_complete()` and require fresh target-source events and nonzero successful
+submissions, not just the complete flag. It only checks the instrumentation scope
 stated in the report, not coverage of every backend call.
 
 Ordinary ACL fused sequences use the common runner and retain their fused owner
-and member sources. Generated AscendC fused launchers have a void ABI without a
-verifiable per-call SDK return value, so they explicitly mark a gap and fail the
-completeness check. A zero last-error query is not treated as submission proof.
-Direct SDK calls, transfers and graph replay remain outside the hook coverage.
+and member sources. The AscendC CANN host stub keeps its original void ABI.
+Only framework-owned generated libraries link a private `--wrap=rtKernelLaunch`
+wrapper, which forwards all arguments unchanged, calls the original API exactly
+once and returns its original status. SDK files and global interposition are not
+used. CANN still owns delayed registration, argument packing, error checks and
+profiling. A fresh thread-local lexical scope surrounds each generated launch and
+restores any outer scope on exit. A different thread, an ABI that bypasses this
+API, multiple API returns, a stream mismatch or unknown ownership remains an
+explicit gap, never a successful submission. Wrappers in different generated
+libraries cannot override each other.
+
+Schema 2 events add `sdk_result`, `sdk_api` and signed `sdk_status`. CPU events
+have `sdk_result=false`; their status is not SDK evidence. A single nonzero
+AscendC return retains its source and status and increments `failed_submissions`,
+which makes `require_complete()` reject the window. Failures dropped by capacity
+still increment that counter. This observes the API return, not device completion,
+registration success or numerical correctness. Void returns, old ring records and
+zero last-error queries are not submission proof. Direct SDK calls, transfers and
+graph replay remain outside the hook coverage.
 Capture is disabled by default, adds no default SDK queries or synchronization,
 and does not change the old ring's capacity, display or error semantics.
 Host recorder and CPU API tests do not establish ACL hardware acceptance and

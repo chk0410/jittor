@@ -94,6 +94,8 @@ EXTERN_LIB void record_active_launch(BackendStream stream);
 // submission or completed CPU execution. They never synchronize device work.
 EXTERN_LIB bool launch_capture_enabled();
 EXTERN_LIB void record_successful_launch(BackendStream stream);
+// Actual public SDK return, including failure; API name is copied and bounded.
+EXTERN_LIB void record_sdk_launch_result(BackendStream stream, int32 status, const char* api);
 EXTERN_LIB void note_launch_capture_gap(BackendId backend, const char* reason);
 // Process-wide window, including worker threads. Nested/concurrent captures
 // are rejected; only the thread that opened the token may close it.

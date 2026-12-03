@@ -78,11 +78,12 @@ CUDA 的 sticky 错误可能传播到同进程的其他设备。程序已经收�
 传播。尚未报告故障的其他设备若有新提交，仍必须报错。新提交记录以首次失效为界，不会被另一张卡
 重复报出旧错误而清空。这是退出诊断的去重规则，不是故障来源归属的证明。
 
-## 显式成功提交窗口
+## 显式提交观察窗口
 
 `jt.introspection.diagnostics.capture_launches(backend, device=0, capacity=4096)`
 提供独立于候选环的有界观察窗口。目前只接入 CPU executor 成功返回与 ACL
-`BaseOpRunner.launch` 中 SDK 发射函数返回 `ACL_SUCCESS` 的分支。
+`BaseOpRunner.launch` 中 SDK 发射函数返回 `ACL_SUCCESS` 的分支，以及框架自有 AscendC
+生成库中 `rtKernelLaunch` 的真实返回（成功和失败）。
 **ACL 提交成功不代表设备已完成，也不代表数值正确。** 旧候选环也可能在 dispatch 前记录，
 不能替代这些成功事件。
 
@@ -97,21 +98,32 @@ report = capture.require_complete()
 计算的 Worker 内开启/关闭窗口；不要在窗口打开期间 fork。外层 controller 的 with 不能证明
 子进程执行。嵌套/重叠窗口被拒绝，只能由打开它的线程关闭。
 关闭不会等待尚未提交的工作，调用方必须把原有观察边界放在窗口内。token 仅在同一进程
-生命周期内唯一。`start_seq`/`end_seq` 属于独立的成功事件计数器，不能与旧 pre-dispatch
+生命周期内唯一。`start_seq`/`end_seq` 属于独立的观察事件计数器，不能与旧 pre-dispatch
 history 的 seq 比较高水位或一一映射；应使用同一进程、capture ID、backend/device
 和该窗口自己的 `start_seq` 判断新鲜性。
-成功事件有单调序号、实际设备/流、线程、算子和原生来源。`op_id` 和 `fused_members[].id`
+观察事件有单调序号、实际设备/流、线程、算子和原生来源。`op_id` 和 `fused_members[].id`
 是注册的算子类型 ID（`Op::type_id()`），不是唯一图节点身份；融合成员中重复 ID 合法。
 应结合 capture 序号、线程/流和来源区分事件。事件保留的是值，不持有图或 Python 对象。
-ACL 设备号来自成功提交后的 `aclrtGetDevice`，查询失败只标记证据不完整，不改变计算结果。
+普通 runner 的 ACL 设备号来自成功提交后的 `aclrtGetDevice`，查询失败只标记证据不完整。
+AscendC 从框架已有 stream 归属表取得设备号，不新增 SDK 查询或初始化。
 
 事件数允许 1–65536；超出容量保留前面的记录并累计 `dropped`。每条记录最多保留64个融合成员
 及其原始来源。来源缺失、路径/名字/成员截断、已知未观测路径和设备查询失败都显式反映在报告中；
-`require_complete()` 拒绝空窗口或任何不完整记录。返回报告是独立副本。该检查只适用于报告中
+`require_complete()` 拒绝空窗口或任何不完整记录。返回报告是独立副本。原始 `complete=true` 只表示没有已知丢失或失败，空窗口也可为 true；
+验收必须使用 `require_complete()` 并要求窗口中新的目标来源事件及非零成功提交，不能只检查 complete。该检查只适用于报告中
 声明的 instrumentation 范围，不是所有后端调用的完整证明。
 
-普通 ACL fused 序列经过公共 runner，继承 fused owner 与成员来源。AscendC fused 生成发射器
-使用 void ABI，没有可验证的本次 SDK 返回值，因此显式记录 gap 并拒绝完整性；不以 last-error
-查询的零值推断成功。直接 SDK、传输及 graph replay 尚未接入，报告不会声称覆盖它们。
+普通 ACL fused 序列经过公共 runner，继承 fused owner 与成员来源。AscendC 的 CANN host stub
+仍为原 void ABI；仅在框架自有生成库的链接边界使用库内私有 `--wrap=rtKernelLaunch`。
+wrapper 原样传递全部参数、恰好调用一次原 API 并返回原状态，不修改 SDK 文件或全局符号。
+原延迟注册、参数封装、错误检查和 profiling 仍由 CANN stub 负责。每次生成发射器调用使用
+新的线程局部词法作用域，退出恢复外层作用域；其他线程、不经该 API 的 ABI、多次 API 返回、
+流不匹配或归属未知均不能被当成一次成功提交，显式记录 gap。不同生成库的 wrapper 不互相覆盖。
+
+报告 schema 2 的事件新增 `sdk_result`、`sdk_api` 和有符号 `sdk_status`；CPU 事件的
+`sdk_result` 为 false，其 status 不是 SDK 证据。AscendC 单次非零返回也保留来源和状态，并累计
+`failed_submissions`，使 `require_complete()` 拒绝该窗口；溢出丢弃的失败仍计入该计数。
+这是 API 返回观测，不证明设备完成、注册成功或数值正确。不以 void 返回、旧 ring 或 last-error
+零值推断成功。直接 SDK、传输及 graph replay 尚未接入，报告不会声称覆盖它们。
 默认关闭 capture，不新增 SDK 查询或同步；旧环的容量、显示和错误语义保持不变。
 Host recorder 与 CPU API 测试不能代替 ACL 硬件验收，历史失败不能追溯补证。

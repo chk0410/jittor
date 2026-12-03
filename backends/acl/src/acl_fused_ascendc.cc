@@ -50,6 +50,7 @@
 #include "utils/cache_compile.h"
 #include "acl_jittor.h"
 #include "acl_fused_ascendc.h"
+#include "ascendc_launch_capture_source.h"
 
 namespace jittor
 {
@@ -72,7 +73,7 @@ namespace jittor
         constexpr int kMinTile = 256;
         constexpr int kElemsPerBlock = 2048;
 
-        typedef void (*LaunchFn)(void **, uint32_t, uint32_t, void *);
+        typedef void (*LaunchFn)(void **, uint32_t, uint32_t, void *, uint32_t*, int32_t*, void**);
 
         int64 fused_count = 0;
         int64 fused_node_count = 0;
@@ -580,7 +581,10 @@ namespace jittor
             }
             s << "    }\n}\n\n";
 
-            s << "extern \"C\" void jt_asc_launch(void** p, uint32_t n, uint32_t bd, void* stream)\n{\n"
+            s << ascendc_launch_capture_source;
+            s << "extern \"C\" void jt_asc_launch(void** p, uint32_t n, uint32_t bd, void* stream, "
+              << "uint32_t* count, int32_t* status, void** observed_stream)\n{\n"
+              << "    JtAscendcCaptureScope capture(count, status, observed_stream);\n"
               << "    jt_asc_kernel<<<bd, nullptr, (aclrtStream)stream>>>(\n        ";
             for (int i = 0; i < n_in + n_out; i++) s << "(GM_ADDR)p[" << i << "], ";
             s << "n);\n}\n";
@@ -749,7 +753,8 @@ namespace jittor
                 "/asc/include/utils", "/tikcpp/tikcfw", "/tikcpp/tikcfw/interface",
                 "/tikcpp/tikcfw/impl", nullptr};
             for (int i = 0; dirs[i]; i++) inc += " -I" + devkit + dirs[i];
-            inc += " -I" + home + "/include";
+            inc += " -I" + home + "/include -I" + home + "/pkg_inc/runtime"
+                + " -I" + home + "/pkg_inc -I" + home + "/pkg_inc/profiling";
 
             string arch_define;
             if (arch.compare(0, 8, "dav-c310") == 0) arch_define = " -D__DAV_C310__";
@@ -759,7 +764,7 @@ namespace jittor
                 + " --cce-aicore-arch=" + arch
                 + " --cce-auto-sync --cce-mask-opt -w -DTILING_KEY_VAR=0 -fPIC -shared"
                 + cxx + inc;
-            tc.link = " -L" + home + "/lib64 -lascendcl -lruntime";
+            tc.link = " -Wl,--wrap=rtKernelLaunch -L" + home + "/lib64 -lascendcl -lruntime";
             tc.ready = true;
             LOGv << "AscendC fusion toolchain:" << ccec << "arch" << arch;
             return tc;
@@ -1291,11 +1296,20 @@ namespace jittor
         const uint32_t cores = (uint32_t)vector_cores();
         if (bd < 1) bd = 1;
         if (bd > cores) bd = cores;
-        plan->launch(args, n, bd, aclstream);
-        // The generated launcher has a void ABI. Its return cannot attest an
-        // SDK status. Keep this unsupported observation explicit, without
-        // changing execution or adding a synchronization/error query.
-        note_launch_capture_gap(BackendId::Acl, "ascendc_void_launcher");
+        auto stream = aclstream; // Resolve the original stream exactly once.
+        const bool capture = launch_capture_enabled();
+        uint32_t calls = 0;
+        int32_t status = 0;
+        void* observed_stream = nullptr;
+        plan->launch(args, n, bd, stream, capture ? &calls : nullptr,
+                     &status, &observed_stream);
+        if (capture) {
+            // The SDK stub stays void; only the wrapped public API return is
+            // evidence. No current-device/error query or synchronization.
+            int device = acl_owned_stream_device(stream);
+            record_ascendc_launch_result({{BackendId::Acl, device}, stream},
+                                        calls, status, observed_stream);
+        }
         fused_count++;
         fused_node_count += (int64)plan->nodes.size();
         if (getenv("acl_ascendc_report"))

@@ -892,6 +892,14 @@ aclrtStream acl_current_stream() {
     return static_cast<aclrtStream>(compute_stream(acl_runtime_current_device()));
 }
 
+int acl_owned_stream_device(aclrtStream stream) {
+    auto* owner = created_state.load(std::memory_order_acquire);
+    if (!owner) return -1;
+    std::lock_guard<std::recursive_mutex> guard(owner->mutex);
+    auto found = owner->streams.find(stream);
+    return found == owner->streams.end() ? -1 : found->second.device;
+}
+
 int acl_live_graphs() { return live_graphs.load(std::memory_order_acquire); }
 
 void shutdown_acl_backend() noexcept {

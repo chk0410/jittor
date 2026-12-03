@@ -6,6 +6,8 @@ namespace jittor {
 
 EXTERN_LIB int acl_runtime_current_device();
 EXTERN_LIB aclrtStream acl_current_stream();
+// Read existing ownership only; never initializes or queries the SDK.
+EXTERN_LIB int acl_owned_stream_device(aclrtStream stream);
 EXTERN_LIB void shutdown_acl_backend() noexcept;
 
 // Recorded device graphs (aclmdlRI) alive or being recorded. A recording

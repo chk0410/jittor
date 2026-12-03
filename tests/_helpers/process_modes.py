@@ -1,7 +1,10 @@
 """Shared path ownership for native and Torch-mode pytest processes."""
 
 # This CPU recorder contract keeps native semantics despite its structural home.
-NATIVE_MODE_PATHS = ("tests/structure/backends/acl/test_acl_dtype_preservation.py",)
+NATIVE_MODE_PATHS = (
+    "tests/structure/backends/acl/test_acl_dtype_preservation.py",
+    "tests/structure/runtime/test_ascendc_launch_return_capture.py",
+)
 
 
 def is_torch_mode_path(path):

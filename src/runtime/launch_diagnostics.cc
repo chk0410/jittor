@@ -217,6 +217,9 @@ struct CapturedLaunch {
     LaunchRecord launch;
     LaunchCaptureMembers members;
     uint64 thread = 0;
+    int32 sdk_status = 0;
+    bool sdk_result = false;
+    char sdk_api[64] = {};
 };
 struct LaunchCaptureState {
     std::mutex mutex;
@@ -228,7 +231,7 @@ struct LaunchCaptureState {
     size_t capacity = 0;
     vector<CapturedLaunch> records;
     // Fixed counters: arbitrary backend messages cannot grow retained storage.
-    uint64 device_query_failures = 0, unobserved_paths = 0;
+    uint64 device_query_failures = 0, unobserved_paths = 0, failed_submissions = 0;
 };
 LaunchCaptureState& capture_state() {
     static auto* state = new LaunchCaptureState;
@@ -261,7 +264,7 @@ bool launch_capture_enabled() { return capture_on.load(std::memory_order_relaxed
 
 int64 launch_capture_begin(const string& backend, int device, int capacity) {
     if (backend != "cpu" && backend != "acl")
-        throw UserError("launch_capture: only CPU execution and ACL runner SDK submissions are instrumented");
+        throw UserError("launch_capture: only CPU execution and ACL submission hooks are instrumented");
     if (device < 0 || (backend == "cpu" && device != 0))
         throw UserError("launch_capture: invalid device ordinal");
     if (capacity < 1 || capacity > 65536)
@@ -278,22 +281,26 @@ int64 launch_capture_begin(const string& backend, int device, int capacity) {
     state.owner = std::this_thread::get_id();
     state.start_sequence = state.sequence;
     state.seen = state.dropped = state.gaps = 0;
-    state.device_query_failures = state.unobserved_paths = 0;
+    state.device_query_failures = state.unobserved_paths = state.failed_submissions = 0;
     ++state.token;
     state.active.store(true);
     capture_on.store(true, std::memory_order_release);
     return state.token;
 }
 
-void record_successful_launch(BackendStream stream) {
+static void record_capture_result(BackendStream stream, bool sdk_result, int32 status, const char* api) {
     if (!launch_capture_enabled()) return;
     auto& state = capture_state();
     std::lock_guard<std::mutex> guard(state.mutex);
     if (!state.active.load() || (stream.device.backend != state.device.backend || stream.device.index != state.device.index)) return;
     ++state.seen;
+    if (sdk_result && status != 0) ++state.failed_submissions;
     uint64 seq = ++state.sequence;
     if (state.records.size() == state.capacity) { ++state.dropped; return; }
     CapturedLaunch value;
+    value.sdk_result = sdk_result;
+    value.sdk_status = status;
+    if (api) std::strncpy(value.sdk_api, api, sizeof(value.sdk_api)-1);
     if (active_launch) value.launch = *active_launch;
     value.launch.sequence = seq;
     value.launch.device = stream.device;
@@ -313,6 +320,15 @@ void record_successful_launch(BackendStream stream) {
             value.members.ids[i] = active_launch->fused_ids[i];
     }
     state.records.push_back(value);
+}
+
+void record_successful_launch(BackendStream stream) {
+    record_capture_result(stream, stream.device.backend == BackendId::Acl, 0,
+                          stream.device.backend == BackendId::Acl ? "BaseOpRunner.launch" : nullptr);
+}
+
+void record_sdk_launch_result(BackendStream stream, int32 status, const char* api) {
+    record_capture_result(stream, true, status, api);
 }
 
 void note_launch_capture_gap(BackendId backend, const char* reason) {
@@ -344,6 +360,9 @@ string launch_capture_end(int64 token) {
                << ",\"stream\":" << r.stream << ",\"op_id\":" << r.op_id << ",\"name\":";
         json_string(events, r.name, sizeof(r.name));
         bool name_truncated = !r.name[0] || ::strnlen(r.name, sizeof(r.name)) >= sizeof(r.name)-1;
+        events << ",\"sdk_result\":" << (value.sdk_result ? "true" : "false")
+               << ",\"sdk_status\":" << value.sdk_status << ",\"sdk_api\":";
+        json_string(events, value.sdk_api, sizeof(value.sdk_api));
         events << ",\"name_incomplete\":" << (name_truncated ? "true" : "false")
                << ",\"origin\":";
         metadata_complete = write_capture_origin(events, r.origin) && metadata_complete && !name_truncated;
@@ -360,18 +379,19 @@ string launch_capture_end(int64 token) {
         metadata_complete = metadata_complete && !truncated;
         events << "]}";
     }
-    const bool complete = !state.dropped && !state.gaps && metadata_complete;
+    const bool complete = !state.dropped && !state.gaps && !state.failed_submissions && metadata_complete;
     std::ostringstream out;
-    out << "{\"schema\":1,\"capture_id\":" << state.token << ",\"backend\":\""
+    out << "{\"schema\":2,\"capture_id\":" << state.token << ",\"backend\":\""
         << backend_name(state.device.backend) << "\",\"device\":" << state.device.index
         << ",\"event_kind\":\"" << (state.device.backend == BackendId::Cpu
-            ? "cpu_execution_returned" : "acl_sdk_submission_succeeded")
+            ? "cpu_execution_returned" : "acl_sdk_submission_returned")
         << "\",\"coverage\":\"" << (state.device.backend == BackendId::Cpu
-            ? "executor CPU operations" : "BaseOpRunner.launch only; excludes direct SDK, transfer and graph replay")
+            ? "executor CPU operations" : "BaseOpRunner.launch successes and owned AscendC rtKernelLaunch returns; excludes direct SDK, transfer and graph replay")
         << "\",\"completion_verified\":false,\"start_seq\":" << state.start_sequence
         << ",\"end_seq\":" << state.sequence << ",\"capacity\":" << state.capacity
         << ",\"seen\":" << state.seen << ",\"retained\":" << state.records.size()
         << ",\"dropped\":" << state.dropped << ",\"gaps\":" << state.gaps
+        << ",\"failed_submissions\":" << state.failed_submissions
         << ",\"device_query_failures\":" << state.device_query_failures
         << ",\"unobserved_paths\":" << state.unobserved_paths
         << ",\"metadata_complete\":" << (metadata_complete ? "true" : "false")

@@ -233,7 +233,8 @@ class Counters(_ReadOnly):
 class LaunchCapture:
     """Explicit process-wide observation window; never evaluates or syncs work.
 
-    Only instrumented successful submission points are covered. ACL success
+    Only instrumented submission points are covered; reported SDK failures
+    make the window incomplete. ACL success
     means SDK acceptance, not completion or numerical correctness. Exiting a
     window does not drain async workers: callers must use their existing work
     completion boundary inside the window. Overlapping windows are rejected.
@@ -304,7 +305,7 @@ class Diagnostics(_ReadOnly):
         return self._core.async_launch_history(backend, device, native_stream)
 
     def capture_launches(self, backend, device=0, capacity=4096):
-        """Capture CPU executions or ACL BaseOpRunner SDK submissions.
+        """Capture CPU executions, ACL runner successes and owned AscendC SDK returns.
 
         Source/member truncation, bounded overflow and known unobserved paths
         are explicit; require_complete rejects them. This does not claim
