@@ -7,6 +7,7 @@ Snapshots are detached observations, not an atomic process-wide checkpoint.
 from collections import namedtuple
 from collections.abc import Mapping
 import operator
+import json
 from typing import TYPE_CHECKING, FrozenSet, Sequence
 
 from .capability import Capabilities, Capability, CapabilityState
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
         def number_of_lived_vars(self) -> int: ...
         def number_of_lived_ops(self) -> int: ...
         def async_launch_history(self, backend: str, device: int, stream: int) -> str: ...
+        def launch_capture_begin(self, backend: str, device: int, capacity: int) -> int: ...
+        def launch_capture_end(self, token: int) -> str: ...
 
 
 class _ReadOnly:
@@ -227,6 +230,55 @@ class Counters(_ReadOnly):
                                self.live_vars, self.live_ops)
 
 
+class LaunchCapture:
+    """Explicit process-wide observation window; never evaluates or syncs work.
+
+    Only instrumented successful submission points are covered. ACL success
+    means SDK acceptance, not completion or numerical correctness. Exiting a
+    window does not drain async workers: callers must use their existing work
+    completion boundary inside the window. Overlapping windows are rejected.
+    """
+    def __init__(self, core, backend, device, capacity):
+        self._core = core
+        self._args = (backend, device, capacity)
+        self._token = None
+        self._entered = False
+        self._report = None
+
+    def __enter__(self):
+        if self._entered:
+            raise RuntimeError("launch capture objects are single-use")
+        self._token = self._core.launch_capture_begin(*self._args)
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if self._token is None:
+            raise RuntimeError("launch capture is not active")
+        text = self._core.launch_capture_end(self._token)
+        self._token = None
+        self._report = json.loads(text)
+        return self.report
+
+    @property
+    def report(self):
+        if self._report is None:
+            raise RuntimeError("launch capture has not closed")
+        # A detached value: mutating the returned object cannot turn failed
+        # evidence into a successful require_complete result.
+        return json.loads(json.dumps(self._report))
+
+    def require_complete(self):
+        report = self.report
+        if not report["complete"] or not report["retained"]:
+            raise RuntimeError("launch capture is empty or incomplete; inspect its report")
+        return report
+
+
 class Diagnostics(_ReadOnly):
     """Detached diagnostic text; querying never submits work or waits for a device."""
     __slots__ = ("_core",)
@@ -250,6 +302,24 @@ class Diagnostics(_ReadOnly):
         if stream is not None and native_stream < 0:
             raise ValueError("stream must be a nonnegative handle or None")
         return self._core.async_launch_history(backend, device, native_stream)
+
+    def capture_launches(self, backend, device=0, capacity=4096):
+        """Capture CPU executions or ACL BaseOpRunner SDK submissions.
+
+        Source/member truncation, bounded overflow and known unobserved paths
+        are explicit; require_complete rejects them. This does not claim
+        coverage of direct SDK calls, transfers or graph replay.
+        """
+        if not isinstance(backend, str):
+            raise TypeError("backend must be a name")
+        device, capacity = operator.index(device), operator.index(capacity)
+        if backend not in ("cpu", "acl"):
+            raise ValueError("only cpu and acl have instrumented submission points")
+        if device < 0 or (backend == "cpu" and device != 0):
+            raise ValueError("invalid device ordinal")
+        if not 1 <= capacity <= 65536:
+            raise ValueError("capacity must be between 1 and 65536")
+        return LaunchCapture(self._core, backend, device, capacity)
 
 
 class Introspection(_ReadOnly):

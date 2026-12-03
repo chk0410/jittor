@@ -9,6 +9,8 @@
 #include <new>
 #include <sstream>
 #include <algorithm>
+#include <thread>
+#include <iomanip>
 
 namespace jittor {
 namespace {
@@ -20,6 +22,7 @@ thread_local uint64 active_origin = ~uint64(0);
 thread_local bool entry_active = false;
 thread_local uint64 entry_origin = 0;
 thread_local const LaunchRecord* active_launch = nullptr;
+thread_local const LaunchCaptureMembers* active_members = nullptr;
 thread_local Device error_device{BackendId::Cuda, -1};
 thread_local uintptr_t error_stream = 0;
 thread_local bool error_stream_known = false;
@@ -93,6 +96,7 @@ thread_local LaunchHistory::Impl::Lease LaunchHistory::Impl::lease;
 
 LaunchHistory::LaunchHistory() : impl(std::make_shared<Impl>()) {}
 LaunchHistory::~LaunchHistory() = default;
+constexpr size_t LaunchCaptureMembers::capacity;
 
 uint64 LaunchHistory::intern_origin(const char* file, int line) {
     if (!file || !*file || line <= 0) return 0;
@@ -207,6 +211,179 @@ string LaunchHistory::report(Device device, bool exact_stream, uintptr_t stream)
     return out.str();
 }
 
+
+namespace {
+struct CapturedLaunch {
+    LaunchRecord launch;
+    LaunchCaptureMembers members;
+    uint64 thread = 0;
+};
+struct LaunchCaptureState {
+    std::mutex mutex;
+    std::atomic<bool> active{false};
+    int64 token = 0;
+    uint64 sequence = 0, start_sequence = 0, seen = 0, dropped = 0, gaps = 0;
+    Device device;
+    std::thread::id owner;
+    size_t capacity = 0;
+    vector<CapturedLaunch> records;
+    // Fixed counters: arbitrary backend messages cannot grow retained storage.
+    uint64 device_query_failures = 0, unobserved_paths = 0;
+};
+LaunchCaptureState& capture_state() {
+    static auto* state = new LaunchCaptureState;
+    return *state;
+}
+std::atomic<bool> capture_on{false};
+void json_string(std::ostream& out, const char* value, size_t bound) {
+    out << '"';
+    for (size_t i=0; i<bound && value[i]; ++i) {
+        unsigned char c = value[i];
+        if (c == '"' || c == '\\') out << '\\' << char(c);
+        else if (c < 32) out << "\\u00" << std::hex << std::setw(2)
+                            << std::setfill('0') << int(c) << std::dec;
+        else out << char(c);
+    }
+    out << '"';
+}
+bool write_capture_origin(std::ostream& out, uint64 id) {
+    LaunchOrigin origin;
+    bool known = runtime_launch_history().origin(id, origin);
+    out << "{\"id\":" << id << ",\"known\":" << (known ? "true" : "false")
+        << ",\"truncated\":" << (origin.truncated ? "true" : "false")
+        << ",\"file\":";
+    json_string(out, origin.file, sizeof(origin.file));
+    out << ",\"line\":" << origin.line << '}';
+    return known && !origin.truncated;
+}
+}
+bool launch_capture_enabled() { return capture_on.load(std::memory_order_relaxed); }
+
+int64 launch_capture_begin(const string& backend, int device, int capacity) {
+    if (backend != "cpu" && backend != "acl")
+        throw UserError("launch_capture: only CPU execution and ACL runner SDK submissions are instrumented");
+    if (device < 0 || (backend == "cpu" && device != 0))
+        throw UserError("launch_capture: invalid device ordinal");
+    if (capacity < 1 || capacity > 65536)
+        throw UserError("launch_capture: capacity must be between 1 and 65536");
+    auto& state = capture_state();
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (state.active.load()) throw UserError("launch_capture: a process-wide capture is already active");
+    // Allocation is explicit and bounded at begin, never on submission.
+    vector<CapturedLaunch> records;
+    records.reserve(capacity);
+    state.records.swap(records);
+    state.capacity = capacity;
+    state.device = {backend == "cpu" ? BackendId::Cpu : BackendId::Acl, device};
+    state.owner = std::this_thread::get_id();
+    state.start_sequence = state.sequence;
+    state.seen = state.dropped = state.gaps = 0;
+    state.device_query_failures = state.unobserved_paths = 0;
+    ++state.token;
+    state.active.store(true);
+    capture_on.store(true, std::memory_order_release);
+    return state.token;
+}
+
+void record_successful_launch(BackendStream stream) {
+    if (!launch_capture_enabled()) return;
+    auto& state = capture_state();
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (!state.active.load() || (stream.device.backend != state.device.backend || stream.device.index != state.device.index)) return;
+    ++state.seen;
+    uint64 seq = ++state.sequence;
+    if (state.records.size() == state.capacity) { ++state.dropped; return; }
+    CapturedLaunch value;
+    if (active_launch) value.launch = *active_launch;
+    value.launch.sequence = seq;
+    value.launch.device = stream.device;
+    value.launch.stream = reinterpret_cast<uintptr_t>(stream.handle);
+    value.thread = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    if (active_members) {
+        value.members.count = active_members->count;
+        for (size_t i=0; i<std::min<size_t>(active_members->count, LaunchCaptureMembers::capacity); ++i) {
+            value.members.ids[i] = active_members->ids[i];
+            value.members.origins[i] = active_members->origins[i];
+        }
+    }
+    else if (active_launch && active_launch->fused_count) {
+        // Missing full member metadata remains visible, never inferred.
+        value.members.count = active_launch->fused_count;
+        for (size_t i=0; i<std::min<size_t>(8, value.members.count); ++i)
+            value.members.ids[i] = active_launch->fused_ids[i];
+    }
+    state.records.push_back(value);
+}
+
+void note_launch_capture_gap(BackendId backend, const char* reason) {
+    if (!launch_capture_enabled()) return;
+    auto& state = capture_state();
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (!state.active.load() || state.device.backend != backend) return;
+    // Device is unknown on a failed query; conservatively invalidate the
+    // selected backend window rather than substituting a requested ordinal.
+    ++state.gaps;
+    if (std::strcmp(reason, "device_query_failed") == 0) ++state.device_query_failures;
+    else ++state.unobserved_paths;
+}
+
+string launch_capture_end(int64 token) {
+    auto& state = capture_state();
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (!state.active.load() || token != state.token)
+        throw UserError("launch_capture: inactive or stale token");
+    if (state.owner != std::this_thread::get_id())
+        throw UserError("launch_capture: only the opening thread may close the window");
+    std::ostringstream events;
+    bool metadata_complete = true;
+    for (size_t i=0; i<state.records.size(); ++i) {
+        const auto& value = state.records[i];
+        const auto& r = value.launch;
+        if (i) events << ',';
+        events << "{\"seq\":" << r.sequence << ",\"thread\":" << value.thread
+               << ",\"stream\":" << r.stream << ",\"op_id\":" << r.op_id << ",\"name\":";
+        json_string(events, r.name, sizeof(r.name));
+        bool name_truncated = !r.name[0] || ::strnlen(r.name, sizeof(r.name)) >= sizeof(r.name)-1;
+        events << ",\"name_incomplete\":" << (name_truncated ? "true" : "false")
+               << ",\"origin\":";
+        metadata_complete = write_capture_origin(events, r.origin) && metadata_complete && !name_truncated;
+        bool truncated = value.members.count > LaunchCaptureMembers::capacity || value.members.count != r.fused_count;
+        events << ",\"fused_count\":" << value.members.count
+               << ",\"fused_truncated\":" << (truncated ? "true" : "false")
+               << ",\"fused_members\":[";
+        for (size_t j=0; j<std::min<size_t>(value.members.count, LaunchCaptureMembers::capacity); ++j) {
+            if (j) events << ',';
+            events << "{\"id\":" << value.members.ids[j] << ",\"origin\":";
+            metadata_complete = write_capture_origin(events, value.members.origins[j]) && metadata_complete;
+            events << '}';
+        }
+        metadata_complete = metadata_complete && !truncated;
+        events << "]}";
+    }
+    const bool complete = !state.dropped && !state.gaps && metadata_complete;
+    std::ostringstream out;
+    out << "{\"schema\":1,\"capture_id\":" << state.token << ",\"backend\":\""
+        << backend_name(state.device.backend) << "\",\"device\":" << state.device.index
+        << ",\"event_kind\":\"" << (state.device.backend == BackendId::Cpu
+            ? "cpu_execution_returned" : "acl_sdk_submission_succeeded")
+        << "\",\"coverage\":\"" << (state.device.backend == BackendId::Cpu
+            ? "executor CPU operations" : "BaseOpRunner.launch only; excludes direct SDK, transfer and graph replay")
+        << "\",\"completion_verified\":false,\"start_seq\":" << state.start_sequence
+        << ",\"end_seq\":" << state.sequence << ",\"capacity\":" << state.capacity
+        << ",\"seen\":" << state.seen << ",\"retained\":" << state.records.size()
+        << ",\"dropped\":" << state.dropped << ",\"gaps\":" << state.gaps
+        << ",\"device_query_failures\":" << state.device_query_failures
+        << ",\"unobserved_paths\":" << state.unobserved_paths
+        << ",\"metadata_complete\":" << (metadata_complete ? "true" : "false")
+        << ",\"complete\":" << (complete ? "true" : "false")
+        << ",\"events\":[" << events.str() << "]}";
+    auto result = out.str(); // If allocation throws, the owner can retry end.
+    capture_on.store(false, std::memory_order_release);
+    state.active.store(false);
+    state.records.clear();
+    return result;
+}
+
 void set_launch_origin_capture(LaunchOriginCapture capture) { origin_capture.store(capture); }
 uint64 capture_launch_origin() {
     if (active_origin != ~uint64(0)) return active_origin;
@@ -228,10 +405,15 @@ void leave_launch_origin_entry(bool outer_active, uint64 outer_origin) {
 }
 LaunchOriginScope::LaunchOriginScope(uint64 origin) : previous(active_origin) { active_origin = origin; }
 LaunchOriginScope::~LaunchOriginScope() { active_origin = previous; }
-LaunchOperationScope::LaunchOperationScope(const LaunchRecord& record) : previous(active_launch) {
+LaunchOperationScope::LaunchOperationScope(const LaunchRecord& record, const LaunchCaptureMembers* members)
+    : previous(active_launch), previous_members(active_members) {
     active_launch = &record;
+    active_members = members;
 }
-LaunchOperationScope::~LaunchOperationScope() { active_launch = previous; }
+LaunchOperationScope::~LaunchOperationScope() {
+    active_launch = previous;
+    active_members = previous_members;
+}
 namespace {
 // Trivial process-lifetime storage: teardown may consult it after runtime owners
 // are destroyed. Every backend has its own mask; no device suppresses another.

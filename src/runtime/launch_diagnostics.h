@@ -73,12 +73,34 @@ struct LaunchOriginScope {
 // fills one per operator and launches inside it, and copying 176 bytes into
 // the scope -- and out again for every launch -- was a copy per operator for
 // nothing.
+// Capture owns a bounded copy; these stack values never retain graph objects.
+struct LaunchCaptureMembers {
+    static constexpr size_t capacity = 64;
+    uint32 count = 0;
+    uint32 ids[capacity];
+    uint64 origins[capacity];
+    struct UninitializedTag {};
+    LaunchCaptureMembers() : ids{}, origins{} {}
+    explicit LaunchCaptureMembers(UninitializedTag) : count(0) {}
+};
 struct LaunchOperationScope {
     const LaunchRecord* previous;
-    explicit LaunchOperationScope(const LaunchRecord& record);
+    const LaunchCaptureMembers* previous_members;
+    explicit LaunchOperationScope(const LaunchRecord& record, const LaunchCaptureMembers* members=nullptr);
     ~LaunchOperationScope();
 };
 EXTERN_LIB void record_active_launch(BackendStream stream);
+// Unlike the candidate ring, these are called only after a successful SDK
+// submission or completed CPU execution. They never synchronize device work.
+EXTERN_LIB bool launch_capture_enabled();
+EXTERN_LIB void record_successful_launch(BackendStream stream);
+EXTERN_LIB void note_launch_capture_gap(BackendId backend, const char* reason);
+// Process-wide window, including worker threads. Nested/concurrent captures
+// are rejected; only the thread that opened the token may close it.
+// @pyjt(launch_capture_begin)
+int64 launch_capture_begin(const string& backend, int device=0, int capacity=4096);
+// @pyjt(launch_capture_end)
+string launch_capture_end(int64 token);
 // Whether this process has launched anything on an accelerator. A device fault
 // only surfaces when something waits for the device, and only then is there a
 // device worth waiting for at exit; a CPU-only run must not create a context.

@@ -77,3 +77,41 @@ CUDA 的 sticky 错误可能传播到同进程的其他设备。程序已经收�
 设备此后没有新提交时，退出检查将重复的 sticky 故障去重；非 sticky 错误始终
 传播。尚未报告故障的其他设备若有新提交，仍必须报错。新提交记录以首次失效为界，不会被另一张卡
 重复报出旧错误而清空。这是退出诊断的去重规则，不是故障来源归属的证明。
+
+## 显式成功提交窗口
+
+`jt.introspection.diagnostics.capture_launches(backend, device=0, capacity=4096)`
+提供独立于候选环的有界观察窗口。目前只接入 CPU executor 成功返回与 ACL
+`BaseOpRunner.launch` 中 SDK 发射函数返回 `ACL_SUCCESS` 的分支。
+**ACL 提交成功不代表设备已完成，也不代表数值正确。** 旧候选环也可能在 dispatch 前记录，
+不能替代这些成功事件。
+
+```python
+with jt.introspection.diagnostics.capture_launches("cpu", capacity=4096) as capture:
+    result = operation()
+    result.sync()  # 应用原本的完成边界；capture 自身不提交、重放或同步
+report = capture.require_complete()
+```
+
+窗口只包含同进程工作线程，没有 IPC，不覆盖 spawn/fork 子进程。应先创建 Worker，再在实际
+计算的 Worker 内开启/关闭窗口；不要在窗口打开期间 fork。外层 controller 的 with 不能证明
+子进程执行。嵌套/重叠窗口被拒绝，只能由打开它的线程关闭。
+关闭不会等待尚未提交的工作，调用方必须把原有观察边界放在窗口内。token 仅在同一进程
+生命周期内唯一。`start_seq`/`end_seq` 属于独立的成功事件计数器，不能与旧 pre-dispatch
+history 的 seq 比较高水位或一一映射；应使用同一进程、capture ID、backend/device
+和该窗口自己的 `start_seq` 判断新鲜性。
+成功事件有单调序号、实际设备/流、线程、算子和原生来源。`op_id` 和 `fused_members[].id`
+是注册的算子类型 ID（`Op::type_id()`），不是唯一图节点身份；融合成员中重复 ID 合法。
+应结合 capture 序号、线程/流和来源区分事件。事件保留的是值，不持有图或 Python 对象。
+ACL 设备号来自成功提交后的 `aclrtGetDevice`，查询失败只标记证据不完整，不改变计算结果。
+
+事件数允许 1–65536；超出容量保留前面的记录并累计 `dropped`。每条记录最多保留64个融合成员
+及其原始来源。来源缺失、路径/名字/成员截断、已知未观测路径和设备查询失败都显式反映在报告中；
+`require_complete()` 拒绝空窗口或任何不完整记录。返回报告是独立副本。该检查只适用于报告中
+声明的 instrumentation 范围，不是所有后端调用的完整证明。
+
+普通 ACL fused 序列经过公共 runner，继承 fused owner 与成员来源。AscendC fused 生成发射器
+使用 void ABI，没有可验证的本次 SDK 返回值，因此显式记录 gap 并拒绝完整性；不以 last-error
+查询的零值推断成功。直接 SDK、传输及 graph replay 尚未接入，报告不会声称覆盖它们。
+默认关闭 capture，不新增 SDK 查询或同步；旧环的容量、显示和错误语义保持不变。
+Host recorder 与 CPU API 测试不能代替 ACL 硬件验收，历史失败不能追溯补证。

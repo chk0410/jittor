@@ -99,3 +99,56 @@ subsequent submissions; non-sticky failures always propagate. Other devices with
 work must still report failure. New-work tracking starts at the first loss and
 is not cleared by repeated errors from another device. This is an exit-diagnostic
 deduplication policy, not proof of fault origin.
+
+## Explicit successful-submission windows
+
+`jt.introspection.diagnostics.capture_launches(backend, device=0, capacity=4096)`
+provides bounded observation separate from the candidate ring. Its current hooks
+are successful CPU executor returns and ACL `BaseOpRunner.launch` calls whose SDK
+submission returns `ACL_SUCCESS`. **SDK acceptance is neither device completion
+nor numerical correctness.** Existing candidate records may precede dispatch and
+cannot substitute for successful-submission events.
+
+```python
+with jt.introspection.diagnostics.capture_launches("cpu", capacity=4096) as capture:
+    result = operation()
+    result.sync()  # The application's existing completion boundary.
+report = capture.require_complete()
+```
+
+The window includes worker threads in the same process only; it has no IPC and
+does not collect from spawned or forked child processes. Create workers first,
+then open and close the window inside the worker that performs the computation;
+do not fork while a window is active. A controller-side context cannot witness
+child-process execution. Nested or overlapping windows are rejected; only the
+opening thread may close one. Closing does not drain
+pending work: put the existing observation boundary inside the window. Each
+window has a token unique within that process lifetime. `start_seq` and `end_seq`
+belong to an independent successful-event counter: they cannot be compared with
+or mapped one-to-one to the old pre-dispatch history sequence. Use the same
+process, capture ID, backend/device and this window's own `start_seq` to establish
+freshness. Successful events have monotonic sequence numbers,
+actual device/stream, thread, operator and native source metadata. `op_id` and
+`fused_members[].id` are registered operator-type IDs (`Op::type_id()`), not unique
+graph-node identities; repeated IDs among fused members are valid. Use the capture
+sequence, thread/stream and source metadata to distinguish events. Retained values
+never own graph nodes or Python objects. ACL device identity comes from
+`aclrtGetDevice` after successful submission. A failed query marks evidence
+incomplete without changing the computation.
+
+Capacity is 1–65536 events. Overflow retains the earliest records and counts
+`dropped`. Each event retains up to 64 fused members with their original sources.
+Missing sources, truncated paths/names/members, known unobserved paths and failed
+device queries are explicit. `require_complete()` rejects empty or incomplete
+windows and returns a detached report. It only checks the instrumentation scope
+stated in the report, not coverage of every backend call.
+
+Ordinary ACL fused sequences use the common runner and retain their fused owner
+and member sources. Generated AscendC fused launchers have a void ABI without a
+verifiable per-call SDK return value, so they explicitly mark a gap and fail the
+completeness check. A zero last-error query is not treated as submission proof.
+Direct SDK calls, transfers and graph replay remain outside the hook coverage.
+Capture is disabled by default, adds no default SDK queries or synchronization,
+and does not change the old ring's capacity, display or error semantics.
+Host recorder and CPU API tests do not establish ACL hardware acceptance and
+cannot retroactively supply evidence for historical failures.

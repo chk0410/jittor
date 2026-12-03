@@ -23,6 +23,7 @@
 //     allocated it, and lives only in unified buffer otherwise.
 // Anything else returns false and the caller runs its normal per-node path.
 // Nothing here ever selects a different backend.
+#include "runtime/launch_diagnostics.h"
 #include <acl/acl.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -1291,6 +1292,10 @@ namespace jittor
         if (bd < 1) bd = 1;
         if (bd > cores) bd = cores;
         plan->launch(args, n, bd, aclstream);
+        // The generated launcher has a void ABI. Its return cannot attest an
+        // SDK status. Keep this unsupported observation explicit, without
+        // changing execution or adding a synchronization/error query.
+        note_launch_capture_gap(BackendId::Acl, "ascendc_void_launcher");
         fused_count++;
         fused_node_count += (int64)plan->nodes.size();
         if (getenv("acl_ascendc_report"))

@@ -926,7 +926,15 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             for (size_t member=0; member<std::min(fused_op.ops.size(), size_t(8)); ++member)
                 launch.fused_ids[member] = fused_op.ops[member]->type_id();
         }
-        LaunchOperationScope launch_scope(launch);
+        LaunchCaptureMembers capture_members(LaunchCaptureMembers::UninitializedTag{});
+        if (launch_capture_enabled() && is_fused_op) {
+            capture_members.count = fused_op.ops.size();
+            for (size_t member=0; member<std::min(fused_op.ops.size(), LaunchCaptureMembers::capacity); ++member) {
+                capture_members.ids[member] = fused_op.ops[member]->type_id();
+                capture_members.origins[member] = fused_op.ops[member]->launch_origin;
+            }
+        }
+        LaunchOperationScope launch_scope(launch, &capture_members);
         Device allocation_target{execution_backend, execution_device};
         #ifdef HAS_ACCELERATOR
         // A genuine accelerator fallback may execute a CPU kernel against
@@ -1100,6 +1108,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         if (execution_backend == BackendId::Cpu
                 && PREDICT_BRANCH_NOT_TAKEN(int_division_by_zero.exchange(0, std::memory_order_relaxed)))
             throw std::runtime_error("ZeroDivisionError: integer division or modulo by zero");
+        if (execution_backend == BackendId::Cpu && launch_capture_enabled())
+            record_successful_launch({{BackendId::Cpu, 0}, nullptr});
         // _JT_SEH_END2;
         #ifdef HAS_ACCELERATOR
         // migrate to gpu

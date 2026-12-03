@@ -28,6 +28,7 @@
 #include "aclnn/aclnn.h"
 #include "binary_op_acl.h"
 #include "base_op.h"
+#include "runtime/launch_diagnostics.h"
 
 namespace jittor
 {
@@ -253,6 +254,14 @@ namespace jittor
             LOGf << "ACL operator" << name
                  << ": execute launcher failed, return code" << launch_ret
                  << acl_error_to_string(launch_ret);
+        if (launch_capture_enabled()) {
+            int32_t device = -1;
+            auto status = aclrtGetDevice(&device);
+            if (status == ACL_SUCCESS && device >= 0)
+                record_successful_launch({{BackendId::Acl, device}, aclstream});
+            else
+                note_launch_capture_gap(BackendId::Acl, "device_query_failed");
+        }
         if (synchronize)
             syncRun();
     }
