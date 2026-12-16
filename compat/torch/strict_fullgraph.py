@@ -103,6 +103,7 @@ def _lower_fx(graph_module, torch):
     parameters = []
     flattened_positions = {}
     row_selections = {}
+    chunk_sequences = set()
     uses_linear = False
     for node in graph_module.graph.nodes:
         if node.op == "placeholder" and not node.args and not node.kwargs:
@@ -149,8 +150,35 @@ def _lower_fx(graph_module, torch):
             inputs = tuple(remapped[tensor] for tensor in tensors)
             remapped[node] = graph.call_function(torch.cat, (inputs, dim))
             continue
+        is_chunk = ((node.op == "call_method" and node.target == "chunk")
+                    or (node.op == "call_function"
+                        and (node.target is torch.chunk or node.target is aten.chunk.default)))
+        if is_chunk:
+            operands = node.args
+            if (len(operands) not in (2, 3) or set(node.kwargs) - {"dim"}
+                    or (len(operands) == 3 and node.kwargs)):
+                raise RuntimeError("Jittor fullgraph requires a static chunk dimension")
+            tensor, count = operands[:2]
+            dim = operands[2] if len(operands) == 3 else node.kwargs.get("dim", 0)
+            if (not isinstance(tensor, Node) or tensor not in remapped or tensor in shape_dimensions
+                    or type(count) is not int or count != 2 or type(dim) is not int or dim != -1):
+                raise RuntimeError("Jittor fullgraph requires two chunks in the last dimension")
+            if any(user.op != "call_function" or user.target is not operator.getitem
+                   or len(user.args) != 2 or user.args[0] is not node or user.kwargs
+                   or type(user.args[1]) is not int or user.args[1] not in (0, 1)
+                   for user in node.users):
+                raise RuntimeError("Jittor fullgraph requires fixed read-only chunk projections")
+            remapped[node] = graph.call_function(torch.chunk, (remapped[tensor], count, dim))
+            chunk_sequences.add(node)
+            continue
         if node.kwargs:
             raise RuntimeError("Jittor fullgraph cannot lower keyword arguments")
+        if (node.op == "call_function" and node.target is operator.getitem and len(node.args) == 2
+                and isinstance(node.args[0], Node) and node.args[0] in chunk_sequences):
+            chunks, index = node.args
+            remapped[node] = graph.call_function(operator.getitem, (remapped[chunks], index))
+            alias_outputs.add(node)
+            continue
         if node.op == "call_method" and node.target == "flatten":
             if (len(node.args) != 1 or not isinstance(node.args[0], Node)
                     or node.args[0] not in remapped or node.args[0].op != "placeholder"):

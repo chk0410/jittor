@@ -371,3 +371,45 @@ def test_fullgraph_limits_cache_positions_to_their_indexing_role():
     compiled = torch.compile(_cache_row_graph(), backend="jittor", fullgraph=True)
     with pytest.raises(RuntimeError, match="a vector"):
         compiled(torch.ones(3, 4), torch.tensor([[0, 1]]))
+
+
+def _rotary_cache_chunk_graph(functional, *, invalid=None):
+    graph = torch.fx.Graph()
+    cache = graph.placeholder("cache")
+    positions = graph.placeholder("positions")
+    positions = graph.call_method("flatten", (positions,))
+    rows = graph.call_method("index_select", (cache, 0, positions))
+    dim = 0 if invalid == "dimension" else -1
+    chunks = (graph.call_function(torch.chunk, (rows, 2), {"dim": dim}) if functional
+              else graph.call_method("chunk", (rows, 2), {"dim": dim}))
+    first = graph.call_function(operator.getitem, (chunks, 0))
+    second = graph.call_function(operator.getitem, (chunks, 2 if invalid == "index" else 1))
+    output = graph.call_function(torch.cat, ((second, first),), {"dim": -1})
+    graph.output(first if invalid == "alias" else output)
+    return torch.fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("functional", [False, True])
+def test_fullgraph_reads_two_rotary_cache_chunks(functional):
+    compiled = torch.compile(_rotary_cache_chunk_graph(functional), backend="jittor", fullgraph=True)
+    for width in (4, 5):
+        cache = torch.arange(3 * width, dtype=torch.float32).reshape(3, width)
+        cut = (width + 1) // 2
+        for indices in ([2, 0], [1, 2]):
+            positions = torch.tensor([indices], dtype=torch.int64)
+            result = compiled(cache, positions)
+            rows = cache.index_select(0, positions.flatten())
+            expected = torch.cat((rows[:, cut:], rows[:, :cut]), dim=-1)
+            torch.testing.assert_close(result, expected, atol=0, rtol=0)
+            assert result.is_contiguous()
+            assert result.untyped_storage().data_ptr() != cache.untyped_storage().data_ptr()
+    assert compiled._graph_replay.stats == {"captured": 2, "replayed": 4, "rebuilt": 0, "graph": 0}
+
+
+@pytest.mark.parametrize(
+    ("invalid", "message"),
+    [("dimension", "two chunks"), ("index", "fixed read-only"), ("alias", "independent storage")],
+)
+def test_fullgraph_rejects_unsupported_chunk_access(invalid, message):
+    with pytest.raises(RuntimeError, match=message):
+        torch.compile(_rotary_cache_chunk_graph(False, invalid=invalid), backend="jittor", fullgraph=True)
