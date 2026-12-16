@@ -316,3 +316,58 @@ def test_fullgraph_linear_replays_new_read_only_weight_values(with_bias):
 def test_fullgraph_rejects_a_returned_weight_data_alias():
     with pytest.raises(RuntimeError, match="independent storage"):
         torch.compile(_read_only_linear_graph(return_weight=True), backend="jittor", fullgraph=True)
+
+
+def _cache_row_graph(*, flatten=False, aten=False, extra_use=False, dim=0):
+    graph = torch.fx.Graph()
+    cache, input_positions = graph.placeholder("cache"), graph.placeholder("positions")
+    positions = graph.call_method("flatten", (input_positions,)) if flatten else input_positions
+    if aten:
+        values = graph.call_function(torch.ops.aten.index_select.default, (cache, dim, positions))
+    else:
+        values = graph.call_method("index_select", (cache, dim, positions))
+    if extra_use:
+        values = graph.call_function(operator.add, (values, positions))
+    graph.output(values)
+    return torch.fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("flatten,aten", [(False, True), (True, False)])
+def test_fullgraph_replays_changed_cache_positions(flatten, aten):
+    compiled = torch.compile(_cache_row_graph(flatten=flatten, aten=aten), backend="jittor", fullgraph=True)
+    table = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    saved = None
+    for dtype, indices in ((torch.int64, [2, 0]), (torch.int64, [1, 1]), (torch.int32, [0, 2])):
+        positions = torch.tensor(indices, dtype=dtype)
+        output = compiled(table, positions.reshape(1, 2) if flatten else positions)
+        reference = torch.stack((table[indices[0]], table[indices[1]]))
+        torch.testing.assert_close(output, reference, atol=0, rtol=0)
+        assert output.stride() == (4, 1)
+        assert output.untyped_storage().data_ptr() != table.untyped_storage().data_ptr()
+        if saved is None:
+            saved = output
+    torch.testing.assert_close(saved, torch.stack((table[2], table[0])), atol=0, rtol=0)
+    assert compiled._graph_replay.stats == {"captured": 2, "replayed": 3, "rebuilt": 0, "graph": 0}
+
+
+def test_fullgraph_rejects_invalid_cache_positions_and_can_replay_again():
+    compiled = torch.compile(_cache_row_graph(flatten=True), backend="jittor", fullgraph=True)
+    table = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    torch.testing.assert_close(compiled(table, torch.tensor([[2]])), table[2:3])
+    for value in (-1, -(2**63), 3, 2**63 - 1):
+        with pytest.raises(IndexError, match="out of bounds"):
+            compiled(table, torch.tensor([[value]], dtype=torch.int64))
+    with pytest.raises(RuntimeError, match="signed int32 or int64"):
+        compiled(table, torch.tensor([[1.0]], dtype=torch.float32))
+    torch.testing.assert_close(compiled(table, torch.tensor([[1]])), table[1:2])
+    assert compiled._graph_replay.stats == {"captured": 1, "replayed": 2, "rebuilt": 0, "graph": 0}
+
+
+def test_fullgraph_limits_cache_positions_to_their_indexing_role():
+    with pytest.raises(RuntimeError, match="used only for index_select"):
+        torch.compile(_cache_row_graph(flatten=True, extra_use=True), backend="jittor", fullgraph=True)
+    with pytest.raises(RuntimeError, match="dimension zero"):
+        torch.compile(_cache_row_graph(dim=1), backend="jittor", fullgraph=True)
+    compiled = torch.compile(_cache_row_graph(), backend="jittor", fullgraph=True)
+    with pytest.raises(RuntimeError, match="a vector"):
+        compiled(torch.ones(3, 4), torch.tensor([[0, 1]]))

@@ -28,6 +28,16 @@ _LEGACY_BINARY_OPS = {
 }
 
 
+def _select_cache_rows(cache, positions):
+    import torch
+
+    positions = positions.long()
+    # The native CPU gather accepts negative advanced indices. Move those
+    # values out of range so index_select rejects them during graph replay.
+    positions = torch.where(positions < 0, cache.size(0), positions)
+    return cache.index_select(0, positions)
+
+
 def _lower(function):
     body = function.__func__ if type(function) is MethodType else function
     if type(body) is not FunctionType or body.__closure__:
@@ -91,6 +101,8 @@ def _lower_fx(graph_module, torch):
     shape_dimensions = set()
     alias_outputs = set()
     parameters = []
+    flattened_positions = {}
+    row_selections = {}
     uses_linear = False
     for node in graph_module.graph.nodes:
         if node.op == "placeholder" and not node.args and not node.kwargs:
@@ -108,9 +120,21 @@ def _lower_fx(graph_module, torch):
                 for value in values
             ):
                 raise RuntimeError("Jittor fullgraph requires computed outputs with independent storage")
+            index_operands = set(row_selections.values())
+            direct_vectors = {index for index in index_operands if index.op == "placeholder"}
+            index_inputs = direct_vectors | set(flattened_positions.values())
+            for value in index_inputs | set(flattened_positions):
+                if not value.users or any(
+                    flattened_positions.get(user) is not value
+                    and (row_selections.get(user) is not value or user.args[0] is value)
+                    for user in value.users
+                ):
+                    raise RuntimeError("Jittor fullgraph requires read-only positions used only for index_select")
             mapped = tuple(remapped[value] for value in values)
             graph.output(mapped if multiple else mapped[0])
-            return inspect.Signature(parameters), _public_graph_module_class()({}, graph), uses_linear
+            index_ranks = {index.target: 1 if index in direct_vectors else None for index in index_inputs}
+            return (inspect.Signature(parameters), _public_graph_module_class()({}, graph),
+                    uses_linear or bool(index_inputs), index_ranks)
         if node.op == "call_function" and (node.target is torch.cat or node.target is aten.cat.default):
             if (len(node.args) not in (1, 2) or set(node.kwargs) - {"dim"}
                     or (len(node.args) == 2 and node.kwargs)):
@@ -127,6 +151,30 @@ def _lower_fx(graph_module, torch):
             continue
         if node.kwargs:
             raise RuntimeError("Jittor fullgraph cannot lower keyword arguments")
+        if node.op == "call_method" and node.target == "flatten":
+            if (len(node.args) != 1 or not isinstance(node.args[0], Node)
+                    or node.args[0] not in remapped or node.args[0].op != "placeholder"):
+                raise RuntimeError("Jittor fullgraph requires a direct positions input for flatten")
+            positions = node.args[0]
+            remapped[node] = graph.call_method("view", (remapped[positions], -1))
+            alias_outputs.add(node)
+            flattened_positions[node] = positions
+            continue
+        is_index_select = ((node.op == "call_method" and node.target == "index_select")
+                           or (node.op == "call_function"
+                               and (node.target is aten.index_select.default
+                                    or node.target is torch.index_select)))
+        if is_index_select:
+            if (len(node.args) != 3 or type(node.args[1]) is not int or node.args[1] != 0
+                    or any(not isinstance(arg, Node) or arg not in remapped
+                           for arg in (node.args[0], node.args[2]))
+                    or node.args[0] in shape_dimensions
+                    or (node.args[2].op != "placeholder" and node.args[2] not in flattened_positions)):
+                raise RuntimeError("Jittor fullgraph requires dimension zero and direct positions for index_select")
+            cache, _, positions = node.args
+            remapped[node] = graph.call_function(_select_cache_rows, (remapped[cache], remapped[positions]))
+            row_selections[node] = positions
+            continue
         is_unsqueeze = ((node.op == "call_method" and node.target == "unsqueeze")
                         or (node.op == "call_function" and node.target is aten.unsqueeze.default))
         if is_unsqueeze:
@@ -234,10 +282,11 @@ def compile_static_cpu(function):
         source_forward = vars(function).get("_compiled_forward")
         if function._has_hooks() or "forward" in vars(function):
             raise RuntimeError("Jittor fullgraph requires an FX module without hooks or forward overrides")
-        signature, graph_module, uses_linear = _lower_fx(function, torch)
+        signature, graph_module, allows_heterogeneous_shapes, index_ranks = _lower_fx(function, torch)
     else:
         signature, graph_module = _lower(function)
-        uses_linear = False
+        allows_heterogeneous_shapes = False
+        index_ranks = {}
     replay = GraphReplay(graph_module)
 
     @functools.wraps(function)
@@ -251,14 +300,20 @@ def compile_static_cpu(function):
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
         values = tuple(bound.arguments.values())
-        for value in values:
+        for name, value in bound.arguments.items():
             if (type(value) is not torch.Tensor or value.device.type != "cpu"
-                    or value.dtype != torch.float32 or value.requires_grad
-                    or value.ndim == 0 or not value.numel()
+                    or value.requires_grad or value.ndim == 0 or not value.numel()
                     or not value.is_contiguous() or value.storage_offset() != 0):
-                raise RuntimeError("Jittor fullgraph requires nonempty contiguous CPU float32 "
+                raise RuntimeError("Jittor fullgraph requires nonempty contiguous CPU "
                                    "Tensor arguments without gradients or storage offsets")
-        if not uses_linear and any(value.shape != values[0].shape for value in values[1:]):
+            if name in index_ranks:
+                if (value.dtype not in (torch.int32, torch.int64)
+                        or (index_ranks[name] == 1 and value.ndim != 1)):
+                    raise RuntimeError("Jittor fullgraph requires signed int32 or int64 positions "
+                                       "and a vector when passed directly to index_select")
+            elif value.dtype != torch.float32:
+                raise RuntimeError("Jittor fullgraph requires float32 Tensor data")
+        if not allows_heterogeneous_shapes and any(value.shape != values[0].shape for value in values[1:]):
             raise RuntimeError("Jittor fullgraph requires equal Tensor argument shapes")
         if torch_autocast_active() or jt.flags.amp_reg:
             raise RuntimeError("Jittor fullgraph does not support autocast")
