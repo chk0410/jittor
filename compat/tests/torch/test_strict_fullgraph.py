@@ -85,3 +85,46 @@ def test_fullgraph_backend_discovery_and_method_binding():
     assert compiled._graph_replay.stats["replayed"] == 1
     with pytest.raises(RuntimeError, match="cannot lower"):
         torch.compile(arithmetic.reads_state, backend="jittor", fullgraph=True)
+
+
+def test_fullgraph_lowers_normalized_fx_reshape_and_real_arithmetic():
+    from torch._inductor.fx_passes.post_grad import view_to_reshape
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    view = graph.call_function(torch.ops.aten.view.default, (x, [2, 2]))
+    other = graph.call_function(torch.ops.aten.reshape.default, (y, [2, 2]))
+    out = graph.call_function(torch.ops.aten.mul.Tensor, (view, other))
+    graph.output(out)
+    program = torch.fx.GraphModule({}, graph)
+    view_to_reshape(program)
+    compiled = torch.compile(program, backend="jittor", fullgraph=True)
+    a, b = torch.arange(4, dtype=torch.float32), torch.ones(4)
+    saved = compiled(a, b)
+    torch.testing.assert_close(saved, a.reshape(2, 2))
+    torch.testing.assert_close(compiled(a, a), a.square().reshape(2, 2))
+    torch.testing.assert_close(saved, a.reshape(2, 2))
+    assert compiled._graph_replay.stats["rebuilt"] == 0
+    assert compiled._graph_replay.stats["replayed"] == 2
+    handle = program.register_forward_hook(lambda *_: pytest.fail("compiled FX executed a hook"))
+    try:
+        with pytest.raises(RuntimeError, match="FX source changed"):
+            compiled(a, b)
+    finally:
+        handle.remove()
+
+
+def test_fullgraph_rejects_a_view_output_and_opaque_fx_calls():
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    view = graph.call_function(torch.ops.aten.reshape.default, (x, [2, 2]))
+    graph.output(view)
+    with pytest.raises(RuntimeError, match="independent storage"):
+        torch.compile(torch.fx.GraphModule({}, graph), backend="jittor", fullgraph=True)
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    graph.output(graph.call_method("sin", (x,)))
+    with pytest.raises(RuntimeError, match="cannot lower FX node"):
+        torch.compile(torch.fx.GraphModule({}, graph), backend="jittor", fullgraph=True)

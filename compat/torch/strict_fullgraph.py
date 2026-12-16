@@ -8,7 +8,7 @@ import operator
 from threading import RLock
 from types import FunctionType, MethodType
 
-from .fx import Graph, Node, _public_graph_module_class
+from .fx import Graph, GraphModule, Node, _public_graph_module_class
 
 
 _REPLAY_LOCK = RLock()
@@ -78,17 +78,78 @@ def _lower(function):
     raise RuntimeError("Jittor fullgraph requires a single computed Tensor result")
 
 
+def _lower_fx(graph_module, torch):
+    """Validate a functional FX graph before it can reach native execution."""
+    aten = torch.ops.aten
+    arithmetic = (
+        (aten.add.Tensor, operator.add, 2), (aten.sub.Tensor, operator.sub, 2),
+        (aten.mul.Tensor, operator.mul, 2), (aten.div.Tensor, operator.truediv, 2),
+        (aten.neg.default, operator.neg, 1),
+    )
+    graph = Graph()
+    remapped = {}
+    parameters = []
+    for node in graph_module.graph.nodes:
+        if node.op == "placeholder" and not node.args and not node.kwargs:
+            parameters.append(inspect.Parameter(node.target, inspect.Parameter.POSITIONAL_OR_KEYWORD))
+            remapped[node] = graph.placeholder(node.target)
+            continue
+        if node.op == "output" and len(node.args) == 1:
+            output = remapped.get(node.args[0]) if isinstance(node.args[0], Node) else None
+            if output is not None and output.op == "call_function" and output.target is not aten.reshape.default:
+                graph.output(output)
+                return inspect.Signature(parameters), _public_graph_module_class()({}, graph)
+            raise RuntimeError("Jittor fullgraph requires an arithmetic output with independent storage")
+        if node.op != "call_function" or node.kwargs:
+            raise RuntimeError("Jittor fullgraph cannot lower FX node " + node.op)
+        if node.target is aten.reshape.default:
+            if len(node.args) != 2:
+                raise RuntimeError("Jittor fullgraph requires a static reshape")
+            value, shape = node.args
+            if (not isinstance(value, Node) or value not in remapped
+                    or not isinstance(shape, (list, tuple))
+                    or any(type(dim) is not int or dim < -1 or dim == 0 for dim in shape)
+                    or shape.count(-1) > 1):
+                raise RuntimeError("Jittor fullgraph requires a static reshape")
+            remapped[node] = graph.call_function(aten.reshape.default, (remapped[value], tuple(shape)))
+            continue
+        for target, op, count in arithmetic:
+            if node.target is target or node.target is op:
+                if (len(node.args) != count or any(not isinstance(arg, Node) or arg not in remapped
+                                                   for arg in node.args)):
+                    raise RuntimeError("Jittor fullgraph requires Tensor FX arithmetic operands")
+                remapped[node] = graph.call_function(op, tuple(remapped[arg] for arg in node.args))
+                break
+        else:
+            raise RuntimeError("Jittor fullgraph cannot lower this FX target")
+    raise RuntimeError("Jittor fullgraph requires a single computed Tensor result")
+
+
 def compile_static_cpu(function):
     import jittor as jt
     import torch
     from jittor._runtime.amp_context import torch_autocast_active
     from jittor._runtime.graph_replay import GraphReplay
 
-    signature, graph_module = _lower(function)
+    source_fx = type(function) in (GraphModule, _public_graph_module_class())
+    if source_fx:
+        source_graph = function.graph
+        source_forward = vars(function).get("_compiled_forward")
+        if function._has_hooks() or "forward" in vars(function):
+            raise RuntimeError("Jittor fullgraph requires an FX module without hooks or forward overrides")
+        signature, graph_module = _lower_fx(function, torch)
+    else:
+        signature, graph_module = _lower(function)
     replay = GraphReplay(graph_module)
 
     @functools.wraps(function)
     def compiled(*args, **kwargs):
+        if source_fx and (function.graph is not source_graph or function._has_hooks()
+                          or "forward" in vars(function)
+                          or vars(function).get("_compiled_forward") is not source_forward):
+            raise RuntimeError("Jittor fullgraph FX source changed after compilation")
+        if graph_module._has_hooks():
+            raise RuntimeError("Jittor fullgraph cannot execute module hooks during capture")
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
         values = tuple(bound.arguments.values())
