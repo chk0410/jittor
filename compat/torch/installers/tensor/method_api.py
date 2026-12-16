@@ -9,7 +9,10 @@ from ...tensor_layout import (
     CHANNELS_LAST_3D, copy_channels_last_3d, is_channels_last_3d, suggests_channels_last_3d,
 )
 from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
-from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, _var_is_cpu_resident
+from ...types import (
+    _PYTHON_SCALAR_DTYPES, _device_type_name, _make_cpu_resident, _make_cuda_resident,
+    _normalize_device_arg, _var_is_cpu_resident,
+)
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
 from ..core import _promote_pair
 from . import interleaved_rope
@@ -1569,7 +1572,7 @@ def _to(self, *args, **kwargs):
         raise NotImplementedError("to supports preserve_format, contiguous_format and channels_last_3d")
     # The keyword form accepts accelerator indices, strings, and device objects.
     if "device" in kwargs and kwargs["device"] is not None:
-        dev = _normalize_device_arg(kwargs["device"], "torch.Tensor.to")
+        dev = _normalize_device_arg(kwargs["device"], "torch.Tensor.to", accept_meta=True)
     # Only the two keywords that can *carry* a device or a dtype join the
     # positional scan. Sweeping every keyword value into it dragged
     # `memory_format="contiguous_format"` through the string branch below,
@@ -1594,7 +1597,7 @@ def _to(self, *args, **kwargs):
         if isinstance(a, _owner.dtype):
             ds = a.name
         elif isinstance(a, _owner.device):
-            dev = _normalize_device_arg(a, "torch.Tensor.to")
+            dev = _normalize_device_arg(a, "torch.Tensor.to", accept_meta=True)
         elif isinstance(a, _NativeVar):
             # .to(other) copies other's dtype AND device.
             ds = _jittor_dtype_name(a.dtype)
@@ -1623,7 +1626,13 @@ def _to(self, *args, **kwargs):
             if bare in _owner.dtype._registry:
                 ds = bare
             else:
-                dev = _normalize_device_arg(a, "torch.Tensor.to")
+                dev = _normalize_device_arg(a, "torch.Tensor.to", accept_meta=True)
+    if dev is not None and _device_type_name(dev) == "meta":
+        from ...meta_conversion import to_metadata
+        if memory_format not in (None, "preserve_format"):
+            raise NotImplementedError("Metadata-only Tensor.to requires preserve_format")
+        target_dtype = None if ds is None else _owner.dtype._registry[ds]
+        return to_metadata(self, target_dtype, copy=copy)
     if dev is None:
         dev = self.device
     channels_last = memory_format == CHANNELS_LAST_3D

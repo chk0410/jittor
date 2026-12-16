@@ -1206,7 +1206,12 @@ def _module_replace_vars(self, convert, recurse=True):
                         if isinstance(gradient, jt.Var):
                             new_gradient = convert(gradient)
                             if new_gradient is not gradient:
-                                gradient.assign(new_gradient)
+                                from ...meta_conversion import is_metadata_only
+                                if replacement is not value and (
+                                        is_metadata_only(new_gradient) or is_metadata_only(gradient)):
+                                    replacement._torch_grad = new_gradient
+                                else:
+                                    gradient.assign(new_gradient)
                     elif replacement is not value:
                         for attribute in ("is_buffer", "persistent", "_jittor_torch_meta_data"):
                             if hasattr(value, attribute):
@@ -1290,6 +1295,10 @@ def _module_to_conversion(ds, dev, copy, v):
     Split out of ``_module_to`` so this file holds no closures; ``_module_to``
     hands the decoded (dtype, device, copy) triple over with a partial.
     """
+    meta_destination = _device_type_name(dev) == "meta"
+    if meta_destination:
+        target_dtype = dtype._registry[ds] if ds is not None and (
+            v.is_floating_point() or v.is_complex()) else None
     frontend_base = next(
         (base for base in reversed(type(v).__mro__)
          if "_frontend_backend" in vars(base)), jt.Var)
@@ -1300,11 +1309,16 @@ def _module_to_conversion(ds, dev, copy, v):
         requested = {}
         if dev is not None:
             requested["device"] = dev
-        if ds is not None:
+        if meta_destination and target_dtype is not None:
+            requested["dtype"] = target_dtype
+        elif not meta_destination and ds is not None:
             requested["dtype"] = dtype._registry[ds]
         if copy:
             requested["copy"] = True
         return v.to(**requested)
+    if meta_destination:
+        from ...meta_conversion import to_metadata
+        return to_metadata(v, target_dtype, copy=copy)
     out = v
     if ds is not None and ds in _MODULE_CONVERTIBLE_DTYPES:
         if hasattr(v, "is_floating_point") and hasattr(v, "is_complex"):
@@ -1349,7 +1363,7 @@ def _module_to(self, *args, **kwargs):
     ds = None
     dev = None
     if "device" in kwargs and kwargs["device"] is not None:
-        dev = _normalize_device_arg(kwargs["device"], "torch.nn.Module.to")
+        dev = _normalize_device_arg(kwargs["device"], "torch.nn.Module.to", accept_meta=True)
     if "dtype" in kwargs and kwargs["dtype"] is not None:
         raw_dt = kwargs["dtype"]
         if isinstance(raw_dt, dtype):
@@ -1365,7 +1379,7 @@ def _module_to(self, *args, **kwargs):
         if isinstance(a, dtype):
             ds = a.name
         elif isinstance(a, device):
-            dev = _normalize_device_arg(a, "torch.nn.Module.to")
+            dev = _normalize_device_arg(a, "torch.nn.Module.to", accept_meta=True)
         elif isinstance(a, jt.Var):
             ds = _jittor_dtype_name(a.dtype)
             dev = a.device
@@ -1373,18 +1387,20 @@ def _module_to(self, *args, **kwargs):
             # torch's Module.to(non_blocking) flag; not a device.
             continue
         elif _is_index(a):
-            dev = _normalize_device_arg(a, "torch.nn.Module.to")
+            dev = _normalize_device_arg(a, "torch.nn.Module.to", accept_meta=True)
         elif isinstance(a, str):
             bare = a.replace("torch.", "")
             if bare in dtype._registry:
                 ds = bare
             else:
-                dev = _normalize_device_arg(a, "torch.nn.Module.to")
+                dev = _normalize_device_arg(a, "torch.nn.Module.to", accept_meta=True)
     if ds is not None and ds not in _MODULE_CONVERTIBLE_DTYPES:
         raise TypeError(
             "nn.Module.to only accepts floating point or complex dtypes, "
             "but got desired dtype=%s" % (ds,))
     dev_kind = _device_type_name(dev)
+    if dev_kind == "meta" and kwargs.get("memory_format") not in (None, "preserve_format"):
+        raise NotImplementedError("Metadata-only Module.to requires preserve_format")
     if dev_kind in ("cuda", "npu"):
         from ...frontend import _placement_request
         _placement_request(jt, dev)
@@ -1402,6 +1418,13 @@ def _module_to(self, *args, **kwargs):
     return self
 
 
+def _module_to_empty_conversion(dev, value):
+    from ...meta_conversion import is_metadata_only, materialize_empty
+    if is_metadata_only(value):
+        return materialize_empty(value, dev)
+    return _module_to_conversion(None, dev, False, value)
+
+
 def _module_to_empty(self, *, device, recurse=True):
     """Torch's ``to_empty``; Jittor has no meta storage, so values survive."""
     # Jittor does not expose meta storage. Models are already materialized,
@@ -1415,7 +1438,7 @@ def _module_to_empty(self, *, device, recurse=True):
         _optimizer_write_scope)
     with _optimizer_write_scope():
         return self._apply(
-            _functools.partial(_module_to_conversion, None, dev, False),
+            _functools.partial(_module_to_empty_conversion, dev),
             recurse=bool(recurse),
         )
 

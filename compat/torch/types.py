@@ -471,7 +471,7 @@ def _device_is_cuda(dev):
     return _device_type_name(dev) in ("cuda", "npu")
 
 
-def _normalize_device_arg(raw_dev, api_name):
+def _normalize_device_arg(raw_dev, api_name, *, accept_meta=False):
     """Validate and normalize a Torch ``device=`` argument (str, int, or device)."""
     if isinstance(raw_dev, device):
         if raw_dev.type in ("cpu", "cuda", "npu", "meta"):
@@ -484,6 +484,8 @@ def _normalize_device_arg(raw_dev, api_name):
     elif isinstance(raw_dev, str):
         bare = raw_dev.replace("torch.", "")
         head, sep, tail = bare.partition(":")
+        if accept_meta and head == "meta":
+            return device(bare)
         if head in ("cpu", "cuda", "npu"):
             if sep and head == "cpu" and tail not in ("", "0"):
                 raise RuntimeError("CPU device does not accept index " + tail)

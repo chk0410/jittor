@@ -562,10 +562,6 @@ def tensor_make_wrapper_subclass(
 
     with tensor_frontend(cls, device=resolved_device):
         value = backend.empty((0,), dtype="float32")
-    if not requires_grad:
-        value.stop_grad()
-    else:
-        value.requires_grad = True
     object.__setattr__(
         value, "_torch_wrapper_meta",
         _WrapperMeta(
@@ -575,4 +571,5 @@ def tensor_make_wrapper_subclass(
             requires_grad=bool(requires_grad), pin_memory=bool(pin_memory),
         ),
     )
+    _w_requires_grad_set(value, requires_grad)
     return value
