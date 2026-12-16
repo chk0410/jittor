@@ -11,6 +11,15 @@ from jittor.compat.torch.installers.nn import attention
 from _helpers import capability
 
 
+@pytest.mark.cpu
+def test_flex_attention_callback_annotations_are_tensor_signatures():
+    from typing import get_args
+    from torch.nn.attention.flex_attention import _mask_mod_signature, _score_mod_signature
+
+    assert get_args(_mask_mod_signature) == ([torch.Tensor] * 4, torch.Tensor)
+    assert get_args(_score_mod_signature) == ([torch.Tensor] * 5, torch.Tensor)
+
+
 def flags():
     cuda = torch.backends.cuda
     return tuple(getattr(cuda, name+'_sdp_enabled')() for name in

@@ -1,5 +1,6 @@
 import contextlib
 import enum
+from typing import Callable
 
 from ...fidelity import Fidelity, register_api_bindings
 import jittor as jt
@@ -404,6 +405,9 @@ def _install_nn_extras(nn, registry=None):
         flex_mod.flex_attention = _flex_attention
         flex_mod.create_block_mask = _api_flex_mod_create_block_mask
         flex_mod.BlockMask = type("BlockMask", (), {})
+        tensor = _torch_target.Tensor
+        flex_mod._mask_mod_signature = Callable[[tensor, tensor, tensor, tensor], tensor]
+        flex_mod._score_mod_signature = Callable[[tensor, tensor, tensor, tensor, tensor], tensor]
         flex_mod._DEFAULT_SPARSE_BLOCK_SIZE = 128
         flex_mod.and_masks = _api_flex_mod_and_masks
         flex_mod.or_masks = _api_flex_mod_or_masks
