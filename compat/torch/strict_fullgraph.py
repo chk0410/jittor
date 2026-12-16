@@ -97,13 +97,19 @@ def _lower_fx(graph_module, torch):
             remapped[node] = graph.placeholder(node.target)
             continue
         if node.op == "output" and len(node.args) == 1:
-            output = remapped.get(node.args[0]) if isinstance(node.args[0], Node) else None
-            if (output is not None and output.op == "call_function"
-                    and node.args[0] not in alias_outputs
-                    and node.args[0] not in shape_dimensions):
-                graph.output(output)
-                return inspect.Signature(parameters), _public_graph_module_class()({}, graph)
-            raise RuntimeError("Jittor fullgraph requires an arithmetic output with independent storage")
+            output = node.args[0]
+            multiple = isinstance(output, tuple)
+            values = output if multiple else (output,)
+            if not values or any(
+                not isinstance(value, Node) or value not in remapped
+                or remapped[value].op != "call_function"
+                or value in alias_outputs or value in shape_dimensions
+                for value in values
+            ):
+                raise RuntimeError("Jittor fullgraph requires computed outputs with independent storage")
+            mapped = tuple(remapped[value] for value in values)
+            graph.output(mapped if multiple else mapped[0])
+            return inspect.Signature(parameters), _public_graph_module_class()({}, graph)
         if node.kwargs:
             raise RuntimeError("Jittor fullgraph cannot lower keyword arguments")
         if node.op == "call_function" and node.target is aten.sym_size.int:
@@ -150,6 +156,12 @@ def _lower_fx(graph_module, torch):
             continue
         if node.op != "call_function":
             raise RuntimeError("Jittor fullgraph cannot lower FX node " + node.op)
+        if node.target is aten.clone.default:
+            if (len(node.args) != 1 or not isinstance(node.args[0], Node)
+                    or node.args[0] not in remapped or node.args[0] in shape_dimensions):
+                raise RuntimeError("Jittor fullgraph requires a Tensor operand for clone")
+            remapped[node] = graph.call_function(aten.clone.default, (remapped[node.args[0]],))
+            continue
         for target, op, count in arithmetic:
             if node.target is target or node.target is op:
                 if (len(node.args) != count or any(not isinstance(arg, Node) or arg not in remapped

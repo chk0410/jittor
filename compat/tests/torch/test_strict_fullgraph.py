@@ -194,3 +194,34 @@ def test_fullgraph_supports_checked_integer_shape_arithmetic():
 def test_fullgraph_rejects_unsupported_shape_arithmetic_before_execution(factor):
     with pytest.raises(RuntimeError, match="checked positive factors"):
         torch.compile(_shape_arithmetic_graph(factor), backend="jittor", fullgraph=True)
+
+
+def _export_style_shape_graph(*, return_view=False):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    width = graph.call_function(torch.ops.aten.sym_size.int, (x, 1))
+    flat_width = graph.call_function(operator.mul, (2, width))
+    view = graph.call_function(torch.ops.aten.reshape.default, (x, [1, flat_width]))
+    square = graph.call_function(torch.ops.aten.mul.Tensor, (view, view))
+    clone = graph.call_function(torch.ops.aten.clone.default, (square,))
+    graph.output((view if return_view else clone,))
+    return torch.fx.GraphModule({}, graph)
+
+
+def test_fullgraph_replays_the_clone_and_tuple_from_a_shape_graph():
+    compiled = torch.compile(_export_style_shape_graph(), backend="jittor", fullgraph=True)
+    initial = torch.arange(6, dtype=torch.float32).view(2, 3)
+    first, = compiled(initial)
+    second, = compiled(initial + 1)
+    assert first.untyped_storage().data_ptr() != initial.untyped_storage().data_ptr()
+    assert first.untyped_storage().data_ptr() != second.untyped_storage().data_ptr()
+    torch.testing.assert_close(first, initial.reshape(1, 6).square(), atol=0, rtol=0)
+    torch.testing.assert_close(second, (initial + 1).reshape(1, 6).square(), atol=0, rtol=0)
+    assert compiled._graph_replay.stats == {
+        "captured": 1, "replayed": 2, "rebuilt": 0, "graph": 0
+    }
+
+
+def test_fullgraph_still_rejects_export_style_tuple_containing_a_view():
+    with pytest.raises(RuntimeError, match="independent storage"):
+        torch.compile(_export_style_shape_graph(return_view=True), backend="jittor", fullgraph=True)
