@@ -1662,6 +1662,8 @@ def install(ctx):
     _modules["torch._functorch.vmap"] = _functorch_vmap
     setattr(g, "_functorch", _functorch_pkg)
     install_torch_library(g, _modules)
+    from ..auto_functionalize import install_auto_functionalize
+    install_auto_functionalize(ctx)
     install_quantized_decomposed(g, _modules.get("torch.ao.quantization.fx._decomposed"))
 
     # torch.func (functorch): functional transforms used by LoRA / meta-learning /
