@@ -114,6 +114,17 @@ def _lower_fx(graph_module, torch):
             remapped[node] = graph.call_function(aten.sym_size.int, (remapped[node.args[0]], node.args[1]))
             shape_dimensions.add(node)
             continue
+        if (node.op == "call_function" and node.target is operator.mul
+                and any(isinstance(arg, Node) and arg in shape_dimensions for arg in node.args)):
+            if (len(node.args) != 2
+                    or any(not (isinstance(arg, Node) and arg in shape_dimensions)
+                           and not (type(arg) is int and 1 <= arg < (1 << 31))
+                           for arg in node.args)):
+                raise RuntimeError("Jittor fullgraph requires checked positive factors for a shape")
+            operands = tuple(remapped[arg] if isinstance(arg, Node) else arg for arg in node.args)
+            remapped[node] = graph.call_function(operator.mul, operands)
+            shape_dimensions.add(node)
+            continue
         is_reshape = node.op == "call_function" and node.target is aten.reshape.default
         is_view = node.op == "call_method" and node.target == "view"
         if is_reshape or is_view:

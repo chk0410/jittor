@@ -1,5 +1,7 @@
 """The explicit backend must compile supported code or reject the entire graph."""
 
+import operator
+
 import pytest
 import torch
 
@@ -161,3 +163,34 @@ def test_fullgraph_rejects_metadata_views_that_escape_or_depend_on_tensor_data()
         torch.compile(_metadata_view_graph(return_view=True), backend="jittor", fullgraph=True)
     with pytest.raises(RuntimeError, match="static reshape"):
         torch.compile(_metadata_view_graph(use_data_as_shape=True), backend="jittor", fullgraph=True)
+
+
+def _shape_arithmetic_graph(factor=2):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    width = graph.call_function(torch.ops.aten.sym_size.int, (x, -1))
+    flat_width = graph.call_function(operator.mul, (factor, width))
+    view = graph.call_function(torch.ops.aten.reshape.default, (x, (1, flat_width)))
+    graph.output(graph.call_function(torch.ops.aten.mul.Tensor, (view, view)))
+    return torch.fx.GraphModule({}, graph)
+
+
+def test_fullgraph_supports_checked_integer_shape_arithmetic():
+    compiled = torch.compile(_shape_arithmetic_graph(), backend="jittor", fullgraph=True)
+    for width in (3, 5):
+        x = torch.arange(2 * width, dtype=torch.float32).view(2, width)
+        result = compiled(x)
+        reference = x.view(1, 2 * width).square()
+        assert result.shape == reference.shape
+        assert result.stride() == reference.stride()
+        assert result.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+        torch.testing.assert_close(result, reference, atol=0, rtol=0)
+    assert compiled._graph_replay.stats == {
+        "captured": 2, "replayed": 2, "rebuilt": 0, "graph": 0
+    }
+
+
+@pytest.mark.parametrize("factor", [0, -1, 2.0, True, 1 << 31])
+def test_fullgraph_rejects_unsupported_shape_arithmetic_before_execution(factor):
+    with pytest.raises(RuntimeError, match="checked positive factors"):
+        torch.compile(_shape_arithmetic_graph(factor), backend="jittor", fullgraph=True)
