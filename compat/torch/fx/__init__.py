@@ -26,6 +26,9 @@ aten dispatch.
 
 from __future__ import absolute_import
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import jittor as jt
 
 from .graph import CodeGen, Graph, PythonCode, _Namespace
@@ -49,16 +52,75 @@ __all__ = [
 
 
 _public_graph_module_cls = None
+_lazy_graph_module_cls = None
+_use_lazy_graph = ContextVar("fx_use_lazy_graph", default=False)
+_skip_lazy_graph = ContextVar("fx_skip_lazy_graph", default=False)
+
+
+class _LazyGraphCodegen:
+    """Defer generation of a real Python forward until code or execution is needed."""
+
+    def recompile(self):
+        self.__dict__["_compiled_forward"] = None
+        self.__dict__["_lazy_python_code"] = None
+
+    def real_recompile(self):
+        if self.__dict__["_compiled_forward"] is None:
+            self.__dict__["_lazy_python_code"] = super().recompile()
+
+    @property
+    def code(self):
+        self.real_recompile()
+        return self.__dict__["_lazy_python_code"].src
+
+    def forward(self, *args, **kwargs):
+        self.real_recompile()
+        return super().forward(*args, **kwargs)
+
+    @classmethod
+    def from_graphmodule(cls, gm):
+        return gm if isinstance(gm, cls) else cls(gm, gm.graph, gm._get_name())
+
+    @staticmethod
+    def force_recompile(gm):
+        if isinstance(gm, _LazyGraphCodegen):
+            gm.real_recompile()
+
+
+@contextmanager
+def _use_lazy_graph_module(should_use):
+    token = _use_lazy_graph.set(bool(should_use) and not _skip_lazy_graph.get())
+    try:
+        yield
+    finally:
+        _use_lazy_graph.reset(token)
+
+
+@contextmanager
+def _force_skip_lazy_graph_module():
+    token = _skip_lazy_graph.set(True)
+    try:
+        yield
+    finally:
+        _skip_lazy_graph.reset(token)
 
 
 def _public_graph_module_class():
+    if _use_lazy_graph.get() and _lazy_graph_module_cls is not None:
+        return _lazy_graph_module_cls
     return _public_graph_module_cls or GraphModule
 
 
-def set_public_graph_module_class(cls):
-    """Install the nn-frontend-adapted GraphModule class used by tracing."""
-    global _public_graph_module_cls
+def _make_graph_module(*args, graph_module_cls=None, **kwargs):
+    cls = graph_module_cls or _public_graph_module_class()
+    return cls(*args, **kwargs)
+
+
+def set_public_graph_module_class(cls, lazy_cls=None):
+    """Install the nn-frontend-adapted GraphModule classes used by tracing."""
+    global _public_graph_module_cls, _lazy_graph_module_cls
     _public_graph_module_cls = cls
+    _lazy_graph_module_cls = lazy_cls
 
 
 def symbolic_trace(root, concrete_args=None):
@@ -69,5 +131,4 @@ def symbolic_trace(root, concrete_args=None):
         name = type(root).__name__
     else:
         name = getattr(root, "__name__", "GraphModule")
-    cls = _public_graph_module_class()
-    return cls(tracer.root, graph, name)
+    return _make_graph_module(tracer.root, graph, name)

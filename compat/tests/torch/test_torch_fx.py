@@ -36,6 +36,66 @@ def _module_graph():
     return graph, x, add, mul
 
 
+class TestLazyGraphModule(unittest.TestCase):
+    def test_codegen_is_deferred_cached_and_invalidated_by_graph_assignment(self):
+        from unittest.mock import patch
+        from torch.fx._lazy_graph_module import _LazyGraphModule, _make_graph_module
+
+        graph, _, add, _ = _module_graph()
+        with patch.object(graph, "python_code", wraps=graph.python_code) as generate:
+            gm = _make_graph_module({}, graph, graph_module_cls=_LazyGraphModule)
+            self.assertIsInstance(gm, fx.GraphModule)
+            generate.assert_not_called()
+            value = torch.ones(2)
+            self.assertEqual(gm(value).tolist(), [4.0, 4.0])
+            self.assertIn("def forward", gm.code)
+            self.assertEqual(gm(value).tolist(), [4.0, 4.0])
+            self.assertEqual(generate.call_count, 1)
+            add.args = (add.args[0], 3)
+            gm.graph = graph
+            self.assertEqual(generate.call_count, 1)
+            self.assertEqual(gm(value).tolist(), [16.0, 16.0])
+            self.assertEqual(generate.call_count, 2)
+
+    def test_trace_honors_nested_lazy_scope_and_restores_on_error(self):
+        from torch.fx._lazy_graph_module import (
+            _LazyGraphModule, _force_skip_lazy_graph_module, _use_lazy_graph_module,
+        )
+
+        def square(x):
+            return x * x
+
+        self.assertNotIsInstance(fx.symbolic_trace(square), _LazyGraphModule)
+        with self.assertRaisesRegex(RuntimeError, "sentinel"):
+            with _use_lazy_graph_module(True):
+                lazy = fx.symbolic_trace(square)
+                self.assertIsInstance(lazy, _LazyGraphModule)
+                self.assertEqual(lazy(torch.arange(3)).tolist(), [0, 1, 4])
+                with _force_skip_lazy_graph_module(), _use_lazy_graph_module(True):
+                    self.assertNotIsInstance(fx.symbolic_trace(square), _LazyGraphModule)
+                self.assertIsInstance(fx.symbolic_trace(square), _LazyGraphModule)
+                raise RuntimeError("sentinel")
+        self.assertNotIsInstance(fx.symbolic_trace(square), _LazyGraphModule)
+
+    def test_dynamo_timing_records_success_and_propagates_errors(self):
+        from torch._dynamo.utils import compilation_time_metrics, dynamo_timed
+
+        key = "test_fx_dynamo_timing"
+        try:
+            @dynamo_timed(key)
+            def measured():
+                return 7
+
+            self.assertEqual(measured(), 7)
+            with self.assertRaisesRegex(RuntimeError, "original"):
+                with dynamo_timed(key):
+                    raise RuntimeError("original")
+            self.assertEqual(len(compilation_time_metrics[key]), 2)
+            self.assertTrue(all(elapsed > 0 for elapsed in compilation_time_metrics[key]))
+        finally:
+            compilation_time_metrics.pop(key, None)
+
+
 class TestGraphAndInterpreter(unittest.TestCase):
     def test_manual_graph_executes_through_jittor_ops(self):
         graph, _, _, _ = _module_graph()

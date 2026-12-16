@@ -4,6 +4,7 @@ import collections as _collections
 import contextlib as _contextlib
 import sys as _sys
 import threading as _threading
+import time as _time
 import weakref as _weakref
 
 import jittor as jt
@@ -29,6 +30,8 @@ from ..fx import (
     Interpreter, Target, Transformer, Tracer, TraceError, _get_qualified_name, _legal_ops,
     _side_effectful_functions, has_side_effect, is_fx_tracing, map_aggregate,
     map_arg, set_public_graph_module_class, symbolic_trace, wrap,
+    _LazyGraphCodegen, _force_skip_lazy_graph_module, _make_graph_module,
+    _public_graph_module_class, _use_lazy_graph_module,
 )
 from .factories import _install_empty_like
 
@@ -1456,7 +1459,16 @@ def install(ctx):
     # operators, and Interpreter must execute them against Jittor tensors.
     # See compat/torch/fx/ for the supported surface and its limitations.
     _public_graph_module = _adapt_module(GraphModule)
-    set_public_graph_module_class(_public_graph_module)
+    class _LazyGraphModule(_LazyGraphCodegen, _public_graph_module):
+        __module__ = "torch.fx._lazy_graph_module"
+
+    set_public_graph_module_class(_public_graph_module, _LazyGraphModule)
+    _fx_lazy = _types2.ModuleType("torch.fx._lazy_graph_module")
+    _fx_lazy._LazyGraphModule = _LazyGraphModule
+    _fx_lazy._get_graph_module_cls = _public_graph_module_class
+    _fx_lazy._make_graph_module = _make_graph_module
+    _fx_lazy._use_lazy_graph_module = _use_lazy_graph_module
+    _fx_lazy._force_skip_lazy_graph_module = _force_skip_lazy_graph_module
     _fx = _types2.ModuleType("torch.fx")
     # A package, so its submodules can be imported and answered below.
     _fx.__path__ = []
@@ -1527,6 +1539,8 @@ def install(ctx):
     _modules["torch.fx.graph"] = _fx_graph
     _modules["torch.fx.proxy"] = _fx_proxy
     _modules["torch.fx.graph_module"] = _fx_graph_module
+    _modules["torch.fx._lazy_graph_module"] = _fx_lazy
+    _fx._lazy_graph_module = _fx_lazy
     _modules["torch.fx.interpreter"] = _fx_interpreter
     _modules["torch.fx._symbolic_trace"] = _fx_symbolic
     _modules["torch.fx._compatibility"] = _fx_compat
@@ -1576,6 +1590,18 @@ def install(ctx):
     _dynamo.eval_frame = _eval_frame
     _modules["torch._dynamo.eval_frame"] = _eval_frame
     _dynamo_utils = _types2.ModuleType("torch._dynamo.utils")
+    compilation_time_metrics = {}
+
+    @_contextlib.contextmanager
+    def dynamo_timed(key):
+        started = _time.perf_counter()
+        try:
+            yield
+        finally:
+            compilation_time_metrics.setdefault(key, []).append(_time.perf_counter() - started)
+
+    _dynamo_utils.compilation_time_metrics = compilation_time_metrics
+    _dynamo_utils.dynamo_timed = dynamo_timed
     _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
     _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported

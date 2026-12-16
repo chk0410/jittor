@@ -88,6 +88,7 @@ class GraphModule(jt.nn.Module):
         namespace = {}
         exec(code.src, globals_, namespace)
         self.__dict__["_compiled_forward"] = namespace["forward"]
+        return code
 
     @property
     def code(self):
