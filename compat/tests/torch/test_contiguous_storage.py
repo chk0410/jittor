@@ -494,3 +494,33 @@ def test_contiguous_storage_and_gradient_npu():
         pytest.skip("No ACL found")
     with jt.flag_scope(use_acl=1, use_cuda=1):
         _check_contiguous("npu")
+
+
+def test_int8_set_from_permuted_kv_storage_preserves_pointer_and_write_through():
+    owner = (torch.arange(81920, dtype=torch.int32) % 251).to(torch.float16)
+    owner = owner.reshape(10, 16, 4, 128)
+    kv = owner.permute(0, 2, 1, 3)
+    storage = kv.untyped_storage()
+    expected = owner.numpy().copy().view(np.int8).reshape(10, 16384)
+    assert kv.stride() == (8192, 128, 512, 1)
+    assert storage.nbytes() == 163840
+
+    blocks = torch.empty(0, dtype=torch.int8).set_(storage, 0, (10, 16384), (16384, 1))
+    assert blocks.dtype == torch.int8 and blocks.stride() == (16384, 1)
+    assert blocks.data_ptr() == storage.data_ptr() == owner.data_ptr()
+    np.testing.assert_array_equal(blocks.numpy(), expected)
+
+    window = torch.empty(0, dtype=torch.int8).set_(storage, 16384, (2, 16384), (16384, 1))
+    assert window.storage_offset() == 16384
+    assert window.data_ptr() == owner.data_ptr() + 16384
+    np.testing.assert_array_equal(window.numpy(), expected[1:3])
+
+    previous = blocks.clone()
+    window.zero_()
+    assert not np.any(owner.numpy()[1:3])
+    np.testing.assert_array_equal(previous.numpy(), expected)
+    np.testing.assert_array_equal(blocks.numpy()[[0, 3]], expected[[0, 3]])
+    original = blocks.data_ptr()
+    with pytest.raises((RuntimeError, ValueError)):
+        blocks.set_(storage, -1, (10, 16384), (16384, 1))
+    assert blocks.data_ptr() == original

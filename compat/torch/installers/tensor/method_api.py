@@ -2022,6 +2022,12 @@ def _dense_permuted_storage_bytes(storage, var, nbytes):
     return _as_byte_view(flat)
 
 
+def _as_strided_in_bounds(nbytes, size, stride, offset):
+    """Whether a nonempty, positive-stride byte view stays in its allocation."""
+    return (offset >= 0 and all(step > 0 for step in stride)
+            and offset + sum((extent - 1) * step for extent, step in zip(size, stride)) < nbytes)
+
+
 def _strided_index(size, stride, base):
     """The flat gather a strided view of `size`/`stride` performs, shifted by `base`."""
     idx = None
@@ -2040,9 +2046,9 @@ def _set_(self, source, storage_offset=0, size=None, stride=None):
     """torch.Tensor.set_ -- re-point this tensor at `source`'s storage.
 
     `source` is a tensor or an untyped-storage carrier. jittor has no
-    general byte storage. A full uint8 request over a dense physical
-    permutation shares the original allocation. Other cases below materialize
-    an image or use the existing tensor view path.
+    general byte storage. A representable int8 or uint8 view over a dense
+    physical permutation shares the original allocation. Other cases below
+    materialize an image or use the existing tensor view path.
 
     A *storage* is byte-addressed from the allocation's origin, exactly as in
     torch: `storage_offset` and `stride` count elements of `self.dtype` and the
@@ -2076,12 +2082,20 @@ def _set_(self, source, storage_offset=0, size=None, stride=None):
         stride = tuple(int(s) for s in stride)
     whole_storage = is_storage and size == (nbytes,) and stride == (1,) \
         and not int(storage_offset)
-    if (whole_storage and isinstance(source, _Storage) and not base.is_contiguous()
-            and base.device == self.device and str(self.dtype).removeprefix("torch.") == "uint8"):
-        allocation_bytes = _dense_permuted_storage_bytes(source, base, int(nbytes))
+    byte_dtype = _jittor_dtype_name(self.dtype)
+    if (isinstance(source, _Storage) and not base.is_contiguous()
+            and base.device == self.device and byte_dtype in ("int8", "uint8")
+            and len(size) == len(stride) and all(s > 0 for s in size)
+            and _as_strided_in_bounds(nbytes, size, stride, int(storage_offset))):
+        allocation_bytes = _dense_permuted_storage_bytes(source, base, nbytes)
         if allocation_bytes is not None:
-            self._update(allocation_bytes)
-            return self
+            if _jittor_dtype_name(allocation_bytes.dtype) != byte_dtype:
+                allocation_bytes = _owner.jt.reinterpret_view(
+                    allocation_bytes, (nbytes,), byte_dtype)
+            result = _as_strided_as_view(allocation_bytes, size, stride, int(storage_offset))
+            if result is not None and result._storage_view_is_physical():
+                self._update(result)
+                return self
     if whole_storage:
         start = int(base._storage_offset()) * _storage_dsize(base)
         member = _as_byte_view(base)
