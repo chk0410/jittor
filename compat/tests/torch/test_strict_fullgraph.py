@@ -278,3 +278,41 @@ def test_fullgraph_replays_functional_unsqueeze_and_cat(use_aten):
 def test_fullgraph_refuses_unsupported_rotary_view_and_cat_routes(invalid, message):
     with pytest.raises(RuntimeError, match=message):
         torch.compile(_rotary_join_graph(False, invalid=invalid), backend="jittor", fullgraph=True)
+
+
+def _read_only_linear_graph(with_bias=True, *, return_weight=False):
+    graph = torch.fx.Graph()
+    x, w = graph.placeholder("x"), graph.placeholder("w")
+    weight_data = graph.call_function(torch._C._autograd._get_data_attr, (w,))
+    bias = graph.placeholder("bias") if with_bias else None
+    output = graph.call_function(torch._C._nn.linear, (x, weight_data, bias))
+    graph.output((weight_data if return_weight else output,))
+    return torch.fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_fullgraph_linear_replays_new_read_only_weight_values(with_bias):
+    compiled = torch.compile(_read_only_linear_graph(with_bias), backend="jittor", fullgraph=True)
+    x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    w = (torch.arange(12, dtype=torch.float32) - 3).reshape(4, 3)
+    b = torch.arange(4, dtype=torch.float32)
+    outputs = []
+    for shift in (0, 2):
+        a, weights, bias = x + shift, w - shift, b + shift
+        args = (a, weights, bias) if with_bias else (a, weights)
+        output, = compiled(*args)
+        outputs.append(output)
+        expected = a @ weights.transpose(0, 1)
+        if with_bias:
+            expected = expected + bias
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+        assert output.stride() == (4, 1)
+        assert output.untyped_storage().data_ptr() not in [t.untyped_storage().data_ptr() for t in args]
+    expected_first = x @ w.transpose(0, 1)
+    torch.testing.assert_close(outputs[0], expected_first + b if with_bias else expected_first)
+    assert compiled._graph_replay.stats == {"captured": 1, "replayed": 2, "rebuilt": 0, "graph": 0}
+
+
+def test_fullgraph_rejects_a_returned_weight_data_alias():
+    with pytest.raises(RuntimeError, match="independent storage"):
+        torch.compile(_read_only_linear_graph(return_weight=True), backend="jittor", fullgraph=True)

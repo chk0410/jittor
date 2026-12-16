@@ -91,6 +91,7 @@ def _lower_fx(graph_module, torch):
     shape_dimensions = set()
     alias_outputs = set()
     parameters = []
+    uses_linear = False
     for node in graph_module.graph.nodes:
         if node.op == "placeholder" and not node.args and not node.kwargs:
             parameters.append(inspect.Parameter(node.target, inspect.Parameter.POSITIONAL_OR_KEYWORD))
@@ -109,7 +110,7 @@ def _lower_fx(graph_module, torch):
                 raise RuntimeError("Jittor fullgraph requires computed outputs with independent storage")
             mapped = tuple(remapped[value] for value in values)
             graph.output(mapped if multiple else mapped[0])
-            return inspect.Signature(parameters), _public_graph_module_class()({}, graph)
+            return inspect.Signature(parameters), _public_graph_module_class()({}, graph), uses_linear
         if node.op == "call_function" and (node.target is torch.cat or node.target is aten.cat.default):
             if (len(node.args) not in (1, 2) or set(node.kwargs) - {"dim"}
                     or (len(node.args) == 2 and node.kwargs)):
@@ -180,6 +181,29 @@ def _lower_fx(graph_module, torch):
             continue
         if node.op != "call_function":
             raise RuntimeError("Jittor fullgraph cannot lower FX node " + node.op)
+        if node.target is torch._C._autograd._get_data_attr:
+            if (len(node.args) != 1 or not isinstance(node.args[0], Node)
+                    or node.args[0] not in remapped or node.args[0] in shape_dimensions):
+                raise RuntimeError("Jittor fullgraph requires a Tensor for a read-only data alias")
+            # Inference inputs already have no grad. Keep the graph's dependency
+            # on the captured input; a separate eager view could hide it.
+            remapped[node] = remapped[node.args[0]]
+            alias_outputs.add(node)
+            continue
+        if (node.target is torch._C._nn.linear
+                or node.target is torch.nn.functional.linear or node.target is aten.linear.default):
+            if len(node.args) not in (2, 3):
+                raise RuntimeError("Jittor fullgraph requires Tensor input and weight for linear")
+            operands = node.args
+            if len(operands) == 3 and operands[2] is None:
+                operands = operands[:2]
+            if any(not isinstance(arg, Node) or arg not in remapped or arg in shape_dimensions
+                   for arg in operands):
+                raise RuntimeError("Jittor fullgraph requires Tensor operands for linear")
+            remapped[node] = graph.call_function(
+                torch.nn.functional.linear, tuple(remapped[arg] for arg in operands))
+            uses_linear = True
+            continue
         if node.target is aten.clone.default:
             if (len(node.args) != 1 or not isinstance(node.args[0], Node)
                     or node.args[0] not in remapped or node.args[0] in shape_dimensions):
@@ -210,9 +234,10 @@ def compile_static_cpu(function):
         source_forward = vars(function).get("_compiled_forward")
         if function._has_hooks() or "forward" in vars(function):
             raise RuntimeError("Jittor fullgraph requires an FX module without hooks or forward overrides")
-        signature, graph_module = _lower_fx(function, torch)
+        signature, graph_module, uses_linear = _lower_fx(function, torch)
     else:
         signature, graph_module = _lower(function)
+        uses_linear = False
     replay = GraphReplay(graph_module)
 
     @functools.wraps(function)
@@ -233,7 +258,7 @@ def compile_static_cpu(function):
                     or not value.is_contiguous() or value.storage_offset() != 0):
                 raise RuntimeError("Jittor fullgraph requires nonempty contiguous CPU float32 "
                                    "Tensor arguments without gradients or storage offsets")
-        if any(value.shape != values[0].shape for value in values[1:]):
+        if not uses_linear and any(value.shape != values[0].shape for value in values[1:]):
             raise RuntimeError("Jittor fullgraph requires equal Tensor argument shapes")
         if torch_autocast_active() or jt.flags.amp_reg:
             raise RuntimeError("Jittor fullgraph does not support autocast")
