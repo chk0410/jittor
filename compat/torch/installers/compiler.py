@@ -601,6 +601,28 @@ def _api_cid(f=None, *a, **k):
 from jittor._runtime.step_capture import tracing as _step_capture_tracing
 
 
+def _api_inductor_view_to_reshape(graph_module):
+    """Normalize aten views in a functional graph and its referenced subgraphs."""
+    torch_module = _compiler_context().target_namespace
+    view = torch_module.ops.aten.view.default
+    reshape = torch_module.ops.aten.reshape.default
+    visited = set()
+
+    def rewrite(module):
+        graph = module.graph
+        if graph in visited:
+            return
+        visited.add(graph)
+        references = {node.target for node in graph.find_nodes(op="get_attr")}
+        for name, child in module.named_children():
+            if name in references and isinstance(child, GraphModule):
+                rewrite(child)
+        for node in graph.find_nodes(op="call_function", target=view):
+            node.target = reshape
+
+    rewrite(graph_module)
+
+
 def _api_fx_statically_known_true(value):
     """Prove a concrete boolean without introducing guards or reading a Tensor."""
     if type(value) is not bool:
@@ -1277,6 +1299,14 @@ def install(ctx):
     _inductor_utils = _types2.ModuleType("torch._inductor.utils")
     _inductor_utils.fresh_cache = _api_inductor_fresh_cache
     _inductor.utils = _inductor_utils
+    _fx_passes = _types2.ModuleType("torch._inductor.fx_passes")
+    _fx_passes.__path__ = []
+    _post_grad = _types2.ModuleType("torch._inductor.fx_passes.post_grad")
+    _post_grad.view_to_reshape = _api_inductor_view_to_reshape
+    _fx_passes.post_grad = _post_grad
+    _inductor.fx_passes = _fx_passes
+    _modules["torch._inductor.fx_passes"] = _fx_passes
+    _modules["torch._inductor.fx_passes.post_grad"] = _post_grad
     # torch._inductor.decomposition: import-time registration hook for custom
     # ops whose decompositions inductor would use. No inductor runs behind this
     # shim, so registering one records nothing and the decorator hands the
