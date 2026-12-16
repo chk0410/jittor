@@ -592,14 +592,14 @@ def _destroy_process_group(group=None):
     state = _context['state']
     world_group = _context['world_group']
     if group is not None and group is not world_group:
-        if _process_group.is_initialized() and _process_group.get_backend() == "gloo":
-            destroy_fn = getattr(_process_group, "destroy_process_group", None)
-            if callable(destroy_fn):
-                import inspect as _inspect
-                if len(_inspect.signature(destroy_fn).parameters) >= 1:
-                    destroy_fn(group)
+        _process_group.destroy_process_group(group)
         _context['pg_map'].pop(group, None)
         return None
+    for subgroup in tuple(_context["pg_map"]):
+        if subgroup is not world_group:
+            _process_group.destroy_process_group(subgroup)
+            _context["pg_map"].pop(subgroup, None)
+    _process_group._close_gloo_subgroup_store()
     state.pop("nccl_barrier", None)
     state.pop("nccl_barrier_sequence", None)
     if _process_group.is_initialized() and _process_group.get_backend() == "gloo":
@@ -930,7 +930,7 @@ def _gather_object(obj, object_gather_list=None, dst=0, group=None,
     return None
 
 
-def _new_group(ranks=None, *args, **kwargs):
+def _new_group(ranks=None, timeout=None, backend=None, *args, **kwargs):
     _context = get_install_context(jt).state["distributed_api"]
     pg_map = _context['pg_map']
     ranks = (
@@ -945,7 +945,9 @@ def _new_group(ranks=None, *args, **kwargs):
            for rank in ranks):
         raise ValueError("process group rank is outside WORLD")
     group = _JittorProcessGroup(ranks, "subgroup")
-    group._create_backend_communicator()
+    group._create_backend_communicator(
+        backend=backend, store=_context["state"].get("store"), timeout=timeout
+    )
     pg_map[group] = (group._get_backend_name(),)
     return group
 

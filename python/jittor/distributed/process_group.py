@@ -44,11 +44,19 @@ _STATE = {
     "local_world_size": 1,
     "device": None,
     "store": None,
+    "gloo_subgroup_store": None,
     "default_group": None,
     "pg_map": {},
 }
 _STORE_GROUP_SEQUENCE = 0
 _GLOO_GROUP_SEQUENCE = 0
+
+
+def _close_gloo_subgroup_store():
+    store = _STATE["gloo_subgroup_store"]
+    if store is not None:
+        _STATE["gloo_subgroup_store"] = None
+        store.close()
 
 
 def _gloo_var_all_reduce(self, op="mean"):
@@ -316,26 +324,53 @@ class ProcessGroup:
         self._backend_handle = 0 if ranks is None else None
         self._gloo_comm = None
 
-    def _create_backend_communicator(self):
+    def _create_backend_communicator(self, *, backend=None, store=None, timeout=None):
+        supported = ("gloo", "nccl", "hccl", "mpi")
+        if backend is None:
+            selected = _default_backend_name()
+            # WORLD can be registered with a device-qualified backend string.
+            if selected not in supported:
+                selected = _runtime_backend()
+        else:
+            selected = str(backend).strip().lower()
+            if selected not in supported:
+                raise ValueError("unsupported process group backend {!r}".format(selected))
+        if selected in ("nccl", "hccl", "mpi") and backend is not None:
+            if getattr(jt.compile_extern, selected + "_ops", None) is None:
+                raise _jittor_error()("requested process group backend {} is unavailable".format(selected))
         # A one-member group performs no collective: every entry point
         # short-circuits on `size() <= 1` before it asks for a communicator.
         # Creating one anyway took the first backend whose ops were published
         # -- MPI on a box with mpicc, whose wrapper refuses uninitialized MPI
         # -- and made a single-card run fail at engine start.
         if self.ranks is not None and len(self.ranks) <= 1:
-            self._backend_kind = _default_backend_name()
+            self._backend_kind = selected
             self._backend_handle = 0
             return
-        if _STATE.get("backend") == "gloo":
+        if selected == "gloo":
+            from .store import _timeout_seconds, rendezvous
+
+            timeout = _timeout_seconds(timeout if timeout is not None else
+                                       float(os.environ.get("JT_RENDEZVOUS_TIMEOUT_S", "300")))
+            if store is None:
+                store = _STATE["store"]
+            if store is None:
+                # All WORLD ranks enter new_group in the same order, including
+                # those that will not join the Gloo sockets. A local NCCL
+                # launcher may have initialized WORLD without a Store.
+                store = _STATE["gloo_subgroup_store"]
+                if store is None:
+                    store, _, _ = next(rendezvous("env://", rank=get_rank(),
+                                                  world_size=get_world_size(), timeout=timeout))
+                    _STATE["gloo_subgroup_store"] = store
             global _GLOO_GROUP_SEQUENCE
             _GLOO_GROUP_SEQUENCE += 1
-            self._backend_kind = "gloo"
+            self._backend_kind = selected
             self._backend_handle = _GLOO_GROUP_SEQUENCE
             local_rank = self.rank()
-            if local_rank >= 0 and self.size() > 1:
+            if local_rank >= 0:
                 from .gloo import GlooCommunicator
-                store = _STATE.get("store")
-                timeout = float(os.environ.get("JT_RENDEZVOUS_TIMEOUT_S", "300"))
+
                 self._gloo_comm = GlooCommunicator(
                     store,
                     rank=local_rank,
@@ -354,6 +389,8 @@ class ProcessGroup:
              getattr(compile_extern, "mpi_ops", None)),
         )
         for kind, module, ops in choices:
+            if selected is not None and kind != selected:
+                continue
             create = getattr(
                 module, "{}_create_process_group".format(kind), None
             )
@@ -379,7 +416,7 @@ class ProcessGroup:
             return
         if self.size() > 1:
             raise NotImplementedError(
-                "Jittor process-group subgroups require NCCL, HCCL or MPI"
+                "Jittor cannot create a process group with backend {}".format(selected)
             )
 
     def _collective_backend(self):
@@ -847,8 +884,8 @@ class ProcessGroup:
         self.all_reduce(marker, "sum").sync(device_sync=True)
         return None
 
-    def new_group(self, ranks, name="subgroup"):
-        return new_group(ranks=ranks, name=name)
+    def new_group(self, ranks, name="subgroup", *, backend=None, timeout=None):
+        return new_group(ranks=ranks, name=name, backend=backend, timeout=timeout)
 
     def rank(self):
         rank = get_rank()
@@ -885,7 +922,7 @@ def get_default_store():
     return _STATE["store"]
 
 
-def new_group(ranks=None, name="subgroup"):
+def new_group(ranks=None, name="subgroup", *, backend=None, timeout=None):
     world_size = get_world_size()
     normalized = tuple(range(world_size)) if ranks is None else tuple(
         int(rank) for rank in ranks)
@@ -896,7 +933,7 @@ def new_group(ranks=None, name="subgroup"):
     if any(rank < 0 or rank >= world_size for rank in normalized):
         raise ValueError("process group rank is outside WORLD")
     group = ProcessGroup(normalized, name)
-    group._create_backend_communicator()
+    group._create_backend_communicator(backend=backend, timeout=timeout)
     _STATE["pg_map"][group] = (group._get_backend_name(),)
     return group
 
@@ -1095,6 +1132,7 @@ def destroy_process_group(group=None):
         if comm is not None:
             comm.close()
             pg._gloo_comm = None
+    _close_gloo_subgroup_store()
     _WORLD._backend_kind = None
     _WORLD._gloo_comm = None
     if was_gloo:

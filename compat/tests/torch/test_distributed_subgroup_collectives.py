@@ -112,6 +112,37 @@ class TestSubgroupCollectiveRouting(unittest.TestCase):
     "requires a multi-rank NCCL launch",
 )
 class TestSubgroupCollectivesMultiRank(unittest.TestCase):
+    def test_explicit_cpu_group_coexists_with_nccl_world(self):
+        rank = dist.get_rank()
+        size = dist.get_world_size()
+        groups = []
+        try:
+            gloo = dist.new_group(backend="gloo")
+            groups.append(gloo)
+            default = dist.new_group()
+            groups.append(default)
+            nccl = dist.new_group(backend="nccl")
+            groups.append(nccl)
+            self.assertEqual(dist.get_backend(), "nccl")
+            fallback_before = jt.core.backend_fallback_count()
+            for group, backend, device in (
+                (gloo, "gloo", "cpu"), (default, "nccl", "cuda"), (nccl, "nccl", "cuda")
+            ):
+                self.assertEqual(dist.get_backend(group), backend)
+                value = torch.tensor([rank + 1], dtype=torch.int32, device=device)
+                alias = value.view(-1)
+                dist.all_reduce(value, group=group)
+                self.assertEqual(value.device.type, device)
+                self.assertEqual(alias.tolist(), [size * (size + 1) // 2])
+                dist.barrier(group=group)
+            gathered = [None] * size
+            dist.all_gather_object(gathered, {"rank": rank}, group=gloo)
+            self.assertEqual(gathered, [{"rank": r} for r in range(size)])
+            self.assertEqual(jt.core.backend_fallback_count(), fallback_before)
+        finally:
+            for group in reversed(groups):
+                dist.destroy_process_group(group)
+
     def test_nccl_subgroup_all_gather_broadcast_barrier_and_objects(self):
         rank = int(jt.rank)
         world = int(jt.world_size)

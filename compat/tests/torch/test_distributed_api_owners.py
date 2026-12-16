@@ -30,8 +30,9 @@ class Group:
     def _get_backend_name(self):
         return "nccl"
 
-    def _create_backend_communicator(self):
+    def _create_backend_communicator(self, *, backend=None, store=None, timeout=None):
         self.created += 1
+        self.backend_arguments = (backend, store, timeout)
 
     def _all_reduce(self, tensor, operation):
         self.reductions.append((tensor, operation))
@@ -107,6 +108,12 @@ def test_group_creation_and_rank_maps(distributed_state, monkeypatch):
     assert owner._get_world_size(group) == 2
     assert owner._api_dist_get_global_rank(group, 1) == 2
     assert owner._api_dist_get_process_group_ranks(group) == [0, 2]
+    assert group.backend_arguments == (None, None, None)
+    store = object()
+    timeout = object()
+    get_install_context(jt).state["distributed_api"]["state"]["store"] = store
+    explicit = owner._new_group([0, 2], timeout, "gloo")
+    assert explicit.backend_arguments == ("gloo", store, timeout)
     with pytest.raises(ValueError, match="unique"):
         owner._new_group([2, 2])
     with pytest.raises(ValueError, match="outside WORLD"):
