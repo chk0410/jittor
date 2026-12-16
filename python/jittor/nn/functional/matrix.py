@@ -1361,6 +1361,16 @@ def _try_batched_slice_matmul(a, b, trans_b=False):
 def _matmul_impl(a, b):
     len_a = a.ndim
     len_b = b.ndim
+    if ((len_a, len_b) in ((1, 2), (2, 1))
+            and a.shape[-1] == b.shape[0]
+            and a.dtype == b.dtype and _jittor_dtype_name(a.dtype) == "bfloat16"
+            and not (jt.flags.amp_reg & jt.amp_flags.prefer32)):
+        # Rank-one operands bypass the GEMM dispatch below. Keep the product
+        # and sum at GEMM precision, then restore the output dtype and rank.
+        left = a.unsqueeze(0) if len_a == 1 else a
+        right_transposed = b.unsqueeze(0) if len_b == 1 else b.transpose()
+        result = _BFloat16MatmulAccumulator.apply(left, right_transposed).cast(a.dtype)
+        return result.squeeze(0 if len_a == 1 else -1)
     if len_b == 1:
         # a: [n, m], b:[m], c:[n]
         return (a * b).sum(-1)
