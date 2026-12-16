@@ -253,3 +253,40 @@ def test_fx_autograd_get_data_attr_preserves_real_storage_and_its_own_version():
     assert (view._version, alias._version) == (initial[0], initial[1] + 1)
     with pytest.raises(TypeError, match="expects a Tensor"):
         read(1)
+
+
+@pytest.mark.parametrize("shape,strides,expected_bytes", [
+    ((3, 2), (1, 3), 24), ((2, 3), (5, 1), 32),
+    ((2, 0), (7, 5), 0), ((3, 2), (0, 1), 8), ((), (), 4),
+])
+def test_empty_strided_owns_requested_physical_storage(shape, strides, expected_bytes):
+    tensor = torch.empty_strided(shape, strides, dtype=torch.float32, requires_grad=True)
+    assert tensor.shape == shape and tensor.stride() == strides
+    assert tensor.untyped_storage().nbytes() == expected_bytes
+    assert tensor.is_leaf and tensor.requires_grad and tensor._base is None
+    with torch.no_grad():
+        if strides == (0, 1):
+            # The allocation intentionally aliases all rows. A non-overlapping
+            # row write verifies that storage without testing the separate
+            # overlapping fill operator contract.
+            tensor[0].fill_(3)
+        else:
+            tensor.fill_(3)
+    assert bool(torch.all(tensor == 3))
+
+
+def test_empty_strided_materializes_layout_and_rejects_bad_arguments():
+    source = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    result = torch.empty_strided((2, 3), (1, 2))
+    result.copy_(source)
+    assert result.data_ptr() != source.data_ptr()
+    assert torch.equal(result, source) and result.stride() == (1, 2)
+    assert torch.empty_strided((0, 2), (-1, 3)).stride() == (6, 3)
+    with pytest.raises(RuntimeError, match="same rank"):
+        torch.empty_strided((2, 3), (1,))
+    with pytest.raises(RuntimeError, match="negative dimension"):
+        torch.empty_strided((2, -3), (1, 2))
+    with pytest.raises(RuntimeError, match="overflowed"):
+        torch.empty_strided((2,), (1 << 62,))
+    with pytest.raises(TypeError):
+        torch.empty_strided((2, 3), (1.5, 2))

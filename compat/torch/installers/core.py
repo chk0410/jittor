@@ -6,6 +6,7 @@ changing the compatibility semantics.
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from functools import lru_cache
+import operator
 from typing import List, Tuple, Union
 
 import jittor as jt
@@ -989,22 +990,51 @@ def as_strided(input, size, stride, storage_offset=None):
     return input.as_strided(size, stride, storage_offset)
 
 
+def _strided_dimensions(values):
+    dims = []
+    for value in values:
+        if isinstance(value, (bool, _np.bool_)):
+            raise TypeError("empty_strided sizes and strides must contain integers")
+        dim = operator.index(value)
+        if not -(1 << 63) <= dim < (1 << 63):
+            raise TypeError("empty_strided sizes and strides must fit a signed 64-bit integer")
+        dims.append(dim)
+    return dims
+
+
 def empty_strided(size, stride, *, dtype=None, layout=None, device=None,
                   requires_grad=False, pin_memory=False):
-    """torch.empty_strided -- a tensor with the requested size and strides.
-
-    jittor tensors are contiguous, so `stride` cannot be honored: the result
-    has `size` with contiguous strides. vLLM-Omni's offload calls this only to
-    get an independent buffer and then `copy_`s into it, so the values are
-    exact. A non-strided `layout` is refused rather than silently ignored.
-    """
+    """Allocate an independent leaf exposing the requested physical strides."""
     if layout is not None and "strided" not in str(layout):
         raise NotImplementedError(
             "torch.empty_strided(layout=%r): only the strided layout exists"
             % (layout,))
+    shape = _strided_dimensions(size)
+    strides = _strided_dimensions(stride)
+    if len(shape) != len(strides):
+        raise RuntimeError("empty_strided sizes and strides must have the same rank")
+    if any(length < 0 for length in shape):
+        raise RuntimeError("empty_strided cannot create a tensor with a negative dimension")
+    empty = 0 in shape
+    if not empty and any(length > 1 and step < 0 for length, step in zip(shape, strides)):
+        raise RuntimeError("Storage size calculation overflowed for negative strides")
+    # An unobservable negative stride is inferred from the next axis by Torch.
+    for axis in range(len(strides) - 1, -1, -1):
+        if strides[axis] < 0:
+            strides[axis] = (strides[axis + 1] * max(shape[axis + 1], 1)
+                             if axis + 1 < len(shape) else 1)
+    count = 0 if empty else 1 + sum((length - 1) * step for length, step in zip(shape, strides))
     g = _misc_context().target_namespace
-    return g.empty(tuple(size), dtype=dtype, device=device,
-                   requires_grad=requires_grad, pin_memory=pin_memory)
+    selected_dtype = g.get_default_dtype() if dtype is None else getattr(g, _dtype_to_str(dtype))
+    if (any(step >= 1 << 63 for step in strides)
+            or count > ((1 << 63) - 1) // selected_dtype.itemsize):
+        raise RuntimeError("Storage size calculation overflowed")
+
+    # Do not attach a caller-visible view base or inherit its version counter.
+    # The alias retains the private backing allocation and requested layout.
+    storage = g.empty((count,), dtype=dtype, device=device, pin_memory=pin_memory)
+    result = storage.as_strided(shape, strides, 0)._storage_data_alias()
+    return result.requires_grad_(requires_grad)
 
 
 def _restore_default_device_index(ctx):
@@ -1522,7 +1552,7 @@ _MISC_DETAILS = {
     "is_autocast_available": "answers for the backends this build can run -- cpu and cuda always, npu when ACL is built -- so it is False for the xpu/mps/xla/ipu/mtia device types torch answers True for",
     "are_deterministic_algorithms_enabled": "reads the accelerator runtime's own deterministic option",
     "as_strided": "gather-based view; reads are exact but the result does not alias the input storage",
-    "empty_strided": "contiguous allocation; the requested strides are not honored",
+    "empty_strided": "independent storage allocated for the requested strides; pinning follows the underlying factory",
     "set_printoptions": "delegates precision, threshold, edgeitems, linewidth, profile, and sci_mode to NumPy print options",
 }
 for _name, _implementation in _MISC_BINDINGS.items():
