@@ -60,3 +60,28 @@ def test_fullgraph_cpu_rejects_unsupported_inputs_options_and_capture():
     with pytest.raises(RuntimeError, match="capture failed"):
         compiled(x.detach(), y=x.detach())
     assert replay.stats["rebuilt"] == 0
+
+
+def test_fullgraph_backend_discovery_and_method_binding():
+    from torch._dynamo.backends.registry import list_backends
+
+    assert list_backends is torch._dynamo.list_backends
+    assert list_backends() == ["eager"]
+    assert list_backends(exclude_tags=()) == ["eager", "jittor"]
+
+    class Arithmetic:
+        scale = 2
+
+        def forward(self, x):
+            return x + 2
+
+        def reads_state(self, x):
+            return x + self.scale
+
+    arithmetic = Arithmetic()
+    x = torch.tensor([1., 2.])
+    compiled = torch.compile(arithmetic.forward, backend="jittor", fullgraph=True)
+    torch.testing.assert_close(compiled(x), torch.tensor([3., 4.]))
+    assert compiled._graph_replay.stats["replayed"] == 1
+    with pytest.raises(RuntimeError, match="cannot lower"):
+        torch.compile(arithmetic.reads_state, backend="jittor", fullgraph=True)

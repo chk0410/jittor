@@ -6,7 +6,7 @@ import inspect
 import math
 import operator
 from threading import RLock
-from types import FunctionType
+from types import FunctionType, MethodType
 
 from .fx import Graph, Node, _public_graph_module_class
 
@@ -29,10 +29,11 @@ _LEGACY_BINARY_OPS = {
 
 
 def _lower(function):
-    if type(function) is not FunctionType or function.__closure__:
-        raise RuntimeError("Jittor fullgraph requires a plain function without free variables")
-    code = function.__code__
-    if (getattr(code, "co_exceptiontable", b"") or "__signature__" in vars(function)
+    body = function.__func__ if type(function) is MethodType else function
+    if type(body) is not FunctionType or body.__closure__:
+        raise RuntimeError("Jittor fullgraph requires a Python function without free variables")
+    code = body.__code__
+    if (getattr(code, "co_exceptiontable", b"") or "__signature__" in vars(body)
             or code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE
                                 | inspect.CO_ASYNC_GENERATOR)):
         raise RuntimeError("Jittor fullgraph cannot lower this function")

@@ -760,7 +760,10 @@ def _api_dynamo_maybe_mark_dynamic(*a, **k):
 
 
 def _api_dynamo_list_backends(exclude_tags=("debug", "experimental")):
-    return ["eager"]
+    backends = ["eager"]
+    if "experimental" not in exclude_tags:
+        backends.append("jittor")
+    return backends
 
 
 def _api_dynamo_mark_unbacked(t, index, hint_override=None, strict=False,
@@ -1657,6 +1660,14 @@ def install(ctx):
     _dynamo.mark_dynamic = _api_dynamo_mark_dynamic
     _dynamo.maybe_mark_dynamic = _api_dynamo_maybe_mark_dynamic
     _dynamo.list_backends = _api_dynamo_list_backends
+    _dynamo_backends = _types2.ModuleType("torch._dynamo.backends")
+    _dynamo_backends.__path__ = []
+    _dynamo_backend_registry = _types2.ModuleType("torch._dynamo.backends.registry")
+    _dynamo_backend_registry.list_backends = _api_dynamo_list_backends
+    _dynamo_backends.registry = _dynamo_backend_registry
+    _dynamo.backends = _dynamo_backends
+    _modules["torch._dynamo.backends"] = _dynamo_backends
+    _modules["torch._dynamo.backends.registry"] = _dynamo_backend_registry
     _dynamo.graph_break = _api_dynamo_graph_break
     _dynamo.reset = _api_dynamo_reset
     _modules["torch._dynamo"] = _dynamo
