@@ -134,8 +134,17 @@ def _lower_fx(graph_module, torch):
             mapped = tuple(remapped[value] for value in values)
             graph.output(mapped if multiple else mapped[0])
             index_ranks = {index.target: 1 if index in direct_vectors else None for index in index_inputs}
+            # Cache rearrangement only moves BF16 data. Arithmetic needs its
+            # own precision contract before it can execute on BF16 arguments.
+            preserves_bfloat16 = bool(row_selections) and all(
+                lowered.op in ("placeholder", "output")
+                or (lowered.op == "call_method" and lowered.target in ("view", "unsqueeze"))
+                or (lowered.op == "call_function" and lowered.target in (
+                    _select_cache_rows, torch.chunk, operator.getitem, torch.cat, aten.clone.default))
+                for lowered in graph.nodes
+            )
             return (inspect.Signature(parameters), _public_graph_module_class()({}, graph),
-                    uses_linear or bool(index_inputs), index_ranks)
+                    uses_linear or bool(index_inputs), index_ranks, preserves_bfloat16)
         if node.op == "call_function" and (node.target is torch.cat or node.target is aten.cat.default):
             if (len(node.args) not in (1, 2) or set(node.kwargs) - {"dim"}
                     or (len(node.args) == 2 and node.kwargs)):
@@ -310,11 +319,13 @@ def compile_static_cpu(function):
         source_forward = vars(function).get("_compiled_forward")
         if function._has_hooks() or "forward" in vars(function):
             raise RuntimeError("Jittor fullgraph requires an FX module without hooks or forward overrides")
-        signature, graph_module, allows_heterogeneous_shapes, index_ranks = _lower_fx(function, torch)
+        (signature, graph_module, allows_heterogeneous_shapes, index_ranks,
+         preserves_bfloat16) = _lower_fx(function, torch)
     else:
         signature, graph_module = _lower(function)
         allows_heterogeneous_shapes = False
         index_ranks = {}
+        preserves_bfloat16 = False
     replay = GraphReplay(graph_module)
 
     @functools.wraps(function)
@@ -328,6 +339,7 @@ def compile_static_cpu(function):
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
         values = tuple(bound.arguments.values())
+        data_dtype = None
         for name, value in bound.arguments.items():
             if (type(value) is not torch.Tensor or value.device.type != "cpu"
                     or value.requires_grad or value.ndim == 0 or not value.numel()
@@ -339,8 +351,12 @@ def compile_static_cpu(function):
                         or (index_ranks[name] == 1 and value.ndim != 1)):
                     raise RuntimeError("Jittor fullgraph requires signed int32 or int64 positions "
                                        "and a vector when passed directly to index_select")
-            elif value.dtype != torch.float32:
-                raise RuntimeError("Jittor fullgraph requires float32 Tensor data")
+                continue
+            if value.dtype != torch.float32 and not (preserves_bfloat16 and value.dtype == torch.bfloat16):
+                raise RuntimeError("Jittor fullgraph requires float32 Tensor data outside BF16 cache rearrangement")
+            if data_dtype is not None and data_dtype != value.dtype:
+                raise RuntimeError("Jittor fullgraph requires a single dtype for Tensor data")
+            data_dtype = value.dtype
         if not allows_heterogeneous_shapes and any(value.shape != values[0].shape for value in values[1:]):
             raise RuntimeError("Jittor fullgraph requires equal Tensor argument shapes")
         if torch_autocast_active() or jt.flags.amp_reg:

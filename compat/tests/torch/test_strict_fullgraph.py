@@ -413,3 +413,32 @@ def test_fullgraph_reads_two_rotary_cache_chunks(functional):
 def test_fullgraph_rejects_unsupported_chunk_access(invalid, message):
     with pytest.raises(RuntimeError, match=message):
         torch.compile(_rotary_cache_chunk_graph(False, invalid=invalid), backend="jittor", fullgraph=True)
+
+
+def test_fullgraph_rearranges_bfloat16_cache_without_changing_storage_words():
+    raw = torch.tensor([[16256, -32768, 32705, 32640],
+                        [16384, 0, -59, -128],
+                        [15821, 16448, -32768, -16896]], dtype=torch.int16)
+    data = raw.view(torch.bfloat16)
+    compiled = torch.compile(_rotary_cache_chunk_graph(False), backend="jittor", fullgraph=True)
+    for indices in ([[2, 0]], [[1, 2]]):
+        positions = torch.tensor(indices, dtype=torch.int64)
+        result = compiled(data, positions)
+        reference = raw.index_select(0, positions.flatten())
+        expected = torch.cat((reference[:, 2:], reference[:, :2]), dim=-1)
+        assert result.dtype == torch.bfloat16
+        assert torch.equal(result.view(torch.int16), expected)
+        assert result.untyped_storage().data_ptr() != data.untyped_storage().data_ptr()
+    assert compiled._graph_replay.stats == {"captured": 1, "replayed": 2, "rebuilt": 0, "graph": 0}
+
+
+def test_fullgraph_does_not_admit_bfloat16_cache_arithmetic():
+    graph = torch.fx.Graph()
+    cache = graph.placeholder("cache")
+    positions = graph.placeholder("positions")
+    rows = graph.call_method("index_select", (cache, 0, positions))
+    graph.output(graph.call_function(operator.add, (rows, rows)))
+    compiled = torch.compile(torch.fx.GraphModule({}, graph), backend="jittor", fullgraph=True)
+    with pytest.raises(RuntimeError, match="requires float32"):
+        compiled(torch.ones(3, 2, dtype=torch.bfloat16), torch.tensor([0, 2]))
+    assert compiled._graph_replay.stats["captured"] == 0
