@@ -77,6 +77,21 @@ class TestLazyGraphModule(unittest.TestCase):
                 raise RuntimeError("sentinel")
         self.assertNotIsInstance(fx.symbolic_trace(square), _LazyGraphModule)
 
+    def test_dynamo_formats_graph_only_when_debug_output_is_rendered(self):
+        from unittest.mock import patch
+        from torch._dynamo.utils import lazy_format_graph_code
+        from torch._dynamo.utils import lazy_format_graph_code
+
+        graph, _, _, _ = _module_graph()
+        gm = fx.GraphModule({}, graph)
+        with patch.object(gm, "print_readable", wraps=gm.print_readable) as readable:
+            formatted = lazy_format_graph_code("partition", gm, maybe_id=0)
+            readable.assert_not_called()
+            text = str(formatted)
+            readable.assert_called_once_with(print_output=False)
+            self.assertIn("===== partition 0 =====", text)
+            self.assertIn("def forward", text)
+
     def test_dynamo_timing_records_success_and_propagates_errors(self):
         from torch._dynamo.utils import compilation_time_metrics, dynamo_timed
 

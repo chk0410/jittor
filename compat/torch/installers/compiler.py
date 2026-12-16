@@ -41,6 +41,25 @@ _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
 _compiled_steps = _weakref.WeakSet()
 
 
+class _LazyGraphCode:
+    def __init__(self, title, graph_module, options):
+        self._title = title
+        self._graph_module = graph_module
+        self._options = options
+
+    def __str__(self):
+        return "===== {} =====\n{}".format(
+            self._title, self._graph_module.print_readable(**self._options))
+
+
+def _lazy_format_graph_code(name, gm, maybe_id=None, **kwargs):
+    kwargs.setdefault("print_output", False)
+    if "colored" in kwargs and not getattr(_sys.stdout, "isatty", lambda: False)():
+        kwargs["colored"] = False
+    title = name if maybe_id is None else "{} {}".format(name, maybe_id)
+    return _LazyGraphCode(title, gm, kwargs)
+
+
 def _release_training_steps(module):
     """Drop stateful CUDA graphs whose training guard just became stale."""
     if not _compiled_steps or jt.core.graph_capture_active():
@@ -1602,6 +1621,7 @@ def install(ctx):
 
     _dynamo_utils.compilation_time_metrics = compilation_time_metrics
     _dynamo_utils.dynamo_timed = dynamo_timed
+    _dynamo_utils.lazy_format_graph_code = _lazy_format_graph_code
     _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
     _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported
