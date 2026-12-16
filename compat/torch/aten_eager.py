@@ -1,4 +1,6 @@
 """Eager execution helpers for unregistered ``torch.ops.aten.<name>`` proxies."""
+import operator
+
 import jittor as jt
 
 
@@ -95,8 +97,30 @@ def _weight_int4pack_mm_with_scales_and_zeros(torch_mod, act, qdata, groupsize, 
     return _dequant_int4_mm(torch_mod, act, w_int, groupsize, scales, zeros)
 
 
-def aten_eager_call(torch_mod, name, function, args, kwargs):
+def _sym_size(self):
+    if not isinstance(self, jt.Var):
+        raise RuntimeError("aten::sym_size() Expected a Tensor for argument 'self'.")
+    return list(self.shape)
+
+
+def _sym_size_int(self, dim):
+    if not isinstance(self, jt.Var):
+        raise RuntimeError("aten::sym_size() Expected a Tensor for argument 'self'.")
+    try:
+        index = operator.index(dim)
+    except TypeError as error:
+        raise RuntimeError("aten::sym_size() Expected an int for argument 'dim'.") from error
+    return self.size(index)
+
+
+def aten_eager_call(torch_mod, name, function, args, kwargs, *, overload="default"):
     """Execute a standard unregistered ``torch.ops.aten.<name>`` on plain tensors."""
+    if name == "sym_size":
+        if overload == "int":
+            return _sym_size_int(*args, **kwargs)
+        if overload == "default":
+            return _sym_size(*args, **kwargs)
+        raise AttributeError("aten::sym_size() has no overload " + overload)
     if name == "linear":
         bias = args[2] if len(args) > 2 else kwargs.get("bias")
         return torch_mod.nn.functional.linear(args[0], args[1], bias)

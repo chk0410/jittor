@@ -88,6 +88,7 @@ from .api import (
     _api_functorch_c_get_unwrapped,
     _api_functorch_c_is_batchedtensor,
     _api_functorch_c_is_functionaltensor,
+    _api_g__C__autograd__get_data_attr,
     _api_g__C__autograd__pop_saved_tensors_default_hooks,
     _api_g__C__autograd__push_saved_tensors_default_hooks,
     _api_mkldnn_is_available,
@@ -475,6 +476,7 @@ def _install_cuda(g, registry=None):
         g._C.Size = g.Size
     if not hasattr(g._C, "_autograd"):
         g._C._autograd = _types.SimpleNamespace()
+    g._C._autograd._get_data_attr = _api_g__C__autograd__get_data_attr
     g._C._autograd._push_saved_tensors_default_hooks = _api_g__C__autograd__push_saved_tensors_default_hooks
     g._C._autograd._pop_saved_tensors_default_hooks = _api_g__C__autograd__pop_saved_tensors_default_hooks
     _modules["torch._C._autograd"] = g._C._autograd

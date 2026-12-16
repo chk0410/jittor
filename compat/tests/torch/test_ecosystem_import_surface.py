@@ -221,3 +221,35 @@ def test_inductor_config_holds_the_tuning_default():
     from torch._inductor.config import max_autotune_gemm_search_space
 
     assert max_autotune_gemm_search_space == "DEFAULT"
+
+
+def test_fx_aten_sym_size_reports_tensor_metadata_and_validates_dimension():
+    tensor = torch.zeros((2, 3)).transpose(0, 1)
+    assert torch.ops.aten.sym_size.default(tensor) == [3, 2]
+    assert type(torch.ops.aten.sym_size.int(tensor, 0)) is int
+    assert torch.ops.aten.sym_size.int(self=tensor, dim=-1) == 2
+    assert torch.ops.aten.sym_size.default(torch.tensor(0)) == []
+    with pytest.raises(IndexError, match="Dimension out of range"):
+        torch.ops.aten.sym_size.int(tensor, 2)
+    with pytest.raises(RuntimeError, match="Expected an int"):
+        torch.ops.aten.sym_size.int(tensor, 1.0)
+    with pytest.raises(RuntimeError, match="Expected a Tensor"):
+        torch.ops.aten.sym_size.int(1, 0)
+
+
+def test_fx_autograd_get_data_attr_preserves_real_storage_and_its_own_version():
+    tensor = torch.arange(24, dtype=torch.float32).reshape(4, 6).requires_grad_()
+    view = tensor[:, 1:4].transpose(0, 1)
+    read = torch._C._autograd._get_data_attr
+    alias = read(view)
+    assert not alias.requires_grad and alias.grad_fn is None
+    assert alias.data_ptr() == view.data_ptr()
+    assert alias.untyped_storage().data_ptr() == view.untyped_storage().data_ptr()
+    assert alias.storage_offset() == view.storage_offset() == 1
+    assert alias.stride() == view.stride() == (1, 6)
+    initial = view._version, alias._version
+    alias.add_(100)
+    assert bool(torch.all(view >= 100))
+    assert (view._version, alias._version) == (initial[0], initial[1] + 1)
+    with pytest.raises(TypeError, match="expects a Tensor"):
+        read(1)

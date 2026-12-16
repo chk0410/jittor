@@ -248,7 +248,7 @@ class _AtenOpOverloadProxy:
         object.__setattr__(self, "__qualname__", "aten.%s.%s" % (name, overload))
         object.__setattr__(self, "__module__", "torch.ops.aten")
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, /, *args, **kwargs):
         from .wrapper_subclass import dispatch_torch_dispatch
         from .aten_eager import aten_eager_call
         handled, result = dispatch_torch_dispatch(self, args, kwargs)
@@ -260,6 +260,7 @@ class _AtenOpOverloadProxy:
             object.__getattribute__(self, "_function"),
             args,
             kwargs,
+            overload=object.__getattribute__(self, "_overload"),
         )
 
     @property
@@ -298,7 +299,7 @@ class _AtenOpProxy:
         object.__setattr__(self, "__qualname__", "aten.%s" % name)
         object.__setattr__(self, "__module__", "torch.ops.aten")
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, /, *args, **kwargs):
         return self.__getattr__("default")(*args, **kwargs)
 
     def __getattr__(self, overload):

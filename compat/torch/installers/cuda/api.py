@@ -2155,6 +2155,13 @@ def _api_mp_reductions_rebuild_tensor(*a, **k):
     return a[0] if a else None
 
 
+def _api_g__C__autograd__get_data_attr(tensor):
+    from ..tensor.method_api import _data_get
+    if not isinstance(tensor, jt.Var):
+        raise TypeError("_get_data_attr expects a Tensor")
+    return _data_get(tensor)
+
+
 def _api_g__C__autograd__push_saved_tensors_default_hooks(*a, **k):
     return None
 
