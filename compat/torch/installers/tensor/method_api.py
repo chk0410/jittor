@@ -2004,6 +2004,24 @@ def _as_byte_view(var):
     return _owner.jt.reinterpret_view(var, (nbytes,), "uint8")
 
 
+def _dense_permuted_storage_bytes(storage, var, nbytes):
+    """Open a physical dense permutation as bytes in allocation order."""
+    if (var._storage_offset() or var.numel() * _storage_dsize(var) != nbytes
+            or not var._storage_view_is_physical()):
+        return None
+    extent = 1
+    for step, size in sorted(zip(var._storage_strides(), var.shape)):
+        if size > 1:
+            if step != extent:
+                return None
+            extent *= size
+    flat = storage._flat_var()
+    if (flat._storage_offset() or flat.numel() * _storage_dsize(flat) != nbytes
+            or not flat.is_contiguous()):
+        return None
+    return _as_byte_view(flat)
+
+
 def _strided_index(size, stride, base):
     """The flat gather a strided view of `size`/`stride` performs, shifted by `base`."""
     idx = None
@@ -2022,8 +2040,9 @@ def _set_(self, source, storage_offset=0, size=None, stride=None):
     """torch.Tensor.set_ -- re-point this tensor at `source`'s storage.
 
     `source` is a tensor or an untyped-storage carrier. jittor has no
-    user-visible byte storage, so `set_` materializes the bytes it is asked for
-    and the two tensors do not share memory. Values are exact either way.
+    general byte storage. A full uint8 request over a dense physical
+    permutation shares the original allocation. Other cases below materialize
+    an image or use the existing tensor view path.
 
     A *storage* is byte-addressed from the allocation's origin, exactly as in
     torch: `storage_offset` and `stride` count elements of `self.dtype` and the
@@ -2057,6 +2076,12 @@ def _set_(self, source, storage_offset=0, size=None, stride=None):
         stride = tuple(int(s) for s in stride)
     whole_storage = is_storage and size == (nbytes,) and stride == (1,) \
         and not int(storage_offset)
+    if (whole_storage and isinstance(source, _Storage) and not base.is_contiguous()
+            and base.device == self.device and str(self.dtype).removeprefix("torch.") == "uint8"):
+        allocation_bytes = _dense_permuted_storage_bytes(source, base, int(nbytes))
+        if allocation_bytes is not None:
+            self._update(allocation_bytes)
+            return self
     if whole_storage:
         start = int(base._storage_offset()) * _storage_dsize(base)
         member = _as_byte_view(base)

@@ -95,6 +95,37 @@ def test_a_storage_serves_a_shard_at_a_nonzero_offset():
         torch.empty(0, dtype=torch.uint8).set_(storage, 0, (storage.nbytes(),), (1,))
 
 
+def _check_set_reopens_permuted_dense_storage(device):
+    backing = torch.arange(1, 49, dtype=torch.float32, device=device).reshape(2, 3, 8)
+    transposed = backing.permute(0, 2, 1)
+    assert not transposed.is_contiguous()
+    storage = transposed.untyped_storage()
+    image = torch.empty(0, dtype=torch.uint8, device=device).set_(
+        storage, 0, (storage.nbytes(),), (1,))
+    assert image.data_ptr() == backing.data_ptr() == storage.data_ptr()
+    expected = np.arange(1, 49, dtype=np.float32).view(np.uint8)
+    np.testing.assert_array_equal(image.cpu().numpy(), expected)
+
+    before = transposed.clone()
+    image.copy_(torch.zeros_like(image))
+    np.testing.assert_array_equal(transposed.cpu().numpy(), np.zeros((2, 8, 3), np.float32))
+    np.testing.assert_array_equal(before.cpu().numpy(),
+                                  np.arange(1, 49, dtype=np.float32).reshape(2, 3, 8).transpose(0, 2, 1))
+
+    del storage, transposed, backing
+    np.testing.assert_array_equal(image.cpu().numpy(), np.zeros(192, np.uint8))
+
+
+@pytest.mark.cpu
+def test_set_reopens_permuted_dense_storage_cpu():
+    _check_set_reopens_permuted_dense_storage("cpu")
+
+
+@pytest.mark.cuda
+def test_set_reopens_permuted_dense_storage_cuda(cuda_contiguous_scope):
+    _check_set_reopens_permuted_dense_storage("cuda")
+
+
 @pytest.mark.cpu
 def test_a_view_with_no_elements_fits_any_tensor():
     """A zero-length axis addresses nothing, so no tensor is too small for it.
