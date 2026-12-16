@@ -601,6 +601,18 @@ def _api_cid(f=None, *a, **k):
 from jittor._runtime.step_capture import tracing as _step_capture_tracing
 
 
+def _api_fx_statically_known_true(value):
+    """Prove a concrete boolean without introducing guards or reading a Tensor."""
+    if type(value) is not bool:
+        raise AssertionError("Expected bool, got %s" % type(value))
+    return value
+
+
+def _api_fx_statically_known_false(value):
+    """Prove a concrete boolean false."""
+    return not _api_fx_statically_known_true(value)
+
+
 def _api_compiler_is_compiling():
     # True while `torch.compile` -- a graph replay or a step capture -- traces
     # the call, which is what libraries ask this to find out.
@@ -1575,6 +1587,15 @@ def install(ctx):
     _modules["torch.fx.interpreter"] = _fx_interpreter
     _modules["torch.fx._symbolic_trace"] = _fx_symbolic
     _modules["torch.fx._compatibility"] = _fx_compat
+    _fx_experimental = _types2.ModuleType("torch.fx.experimental")
+    _fx_experimental.__path__ = []
+    _symbolic_shapes = _types2.ModuleType("torch.fx.experimental.symbolic_shapes")
+    _symbolic_shapes.statically_known_true = _api_fx_statically_known_true
+    _symbolic_shapes.statically_known_false = _api_fx_statically_known_false
+    _fx_experimental.symbolic_shapes = _symbolic_shapes
+    _modules["torch.fx.experimental"] = _fx_experimental
+    _modules["torch.fx.experimental.symbolic_shapes"] = _symbolic_shapes
+    _fx.experimental = _fx_experimental
     g.fx = _fx
     _register_fx_fidelity(_public_graph_module)
     # transformers.cache_utils registers an FX flatten spec for DynamicCache
