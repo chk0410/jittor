@@ -110,8 +110,32 @@ def _lower_fx(graph_module, torch):
             mapped = tuple(remapped[value] for value in values)
             graph.output(mapped if multiple else mapped[0])
             return inspect.Signature(parameters), _public_graph_module_class()({}, graph)
+        if node.op == "call_function" and (node.target is torch.cat or node.target is aten.cat.default):
+            if (len(node.args) not in (1, 2) or set(node.kwargs) - {"dim"}
+                    or (len(node.args) == 2 and node.kwargs)):
+                raise RuntimeError("Jittor fullgraph requires functional cat without an out buffer")
+            tensors = node.args[0]
+            dim = node.args[1] if len(node.args) == 2 else node.kwargs.get("dim", 0)
+            if (not isinstance(tensors, (tuple, list)) or len(tensors) < 2
+                    or type(dim) is not int
+                    or any(not isinstance(tensor, Node) or tensor not in remapped
+                           or tensor in shape_dimensions for tensor in tensors)):
+                raise RuntimeError("Jittor fullgraph requires Tensor operands and a static cat dimension")
+            inputs = tuple(remapped[tensor] for tensor in tensors)
+            remapped[node] = graph.call_function(torch.cat, (inputs, dim))
+            continue
         if node.kwargs:
             raise RuntimeError("Jittor fullgraph cannot lower keyword arguments")
+        is_unsqueeze = ((node.op == "call_method" and node.target == "unsqueeze")
+                        or (node.op == "call_function" and node.target is aten.unsqueeze.default))
+        if is_unsqueeze:
+            if (len(node.args) != 2 or not isinstance(node.args[0], Node)
+                    or node.args[0] not in remapped or node.args[0] in shape_dimensions
+                    or type(node.args[1]) is not int):
+                raise RuntimeError("Jittor fullgraph requires a Tensor and static dimension for unsqueeze")
+            remapped[node] = graph.call_method("unsqueeze", (remapped[node.args[0]], node.args[1]))
+            alias_outputs.add(node)
+            continue
         if node.op == "call_function" and node.target is aten.sym_size.int:
             if (len(node.args) != 2 or not isinstance(node.args[0], Node)
                     or node.args[0] not in remapped or node.args[0] in shape_dimensions

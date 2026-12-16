@@ -225,3 +225,56 @@ def test_fullgraph_replays_the_clone_and_tuple_from_a_shape_graph():
 def test_fullgraph_still_rejects_export_style_tuple_containing_a_view():
     with pytest.raises(RuntimeError, match="independent storage"):
         torch.compile(_export_style_shape_graph(return_view=True), backend="jittor", fullgraph=True)
+
+
+def _rotary_join_graph(use_aten, *, invalid=None):
+    graph = torch.fx.Graph()
+    x, y = graph.placeholder("x"), graph.placeholder("y")
+    if use_aten:
+        left = graph.call_function(torch.ops.aten.unsqueeze.default, (x, -2))
+        right = graph.call_function(torch.ops.aten.unsqueeze.default, (y, -2))
+    else:
+        left = graph.call_method("unsqueeze", (x, -2))
+        right = graph.call_method("unsqueeze", (y, -2))
+    sub = graph.call_function(torch.ops.aten.sub.Tensor, (left, right))
+    add = graph.call_function(torch.ops.aten.add.Tensor, (left, right))
+    if invalid == "out":
+        output = graph.call_function(torch.cat, ((sub, add),), {"dim": -1, "out": x})
+    elif invalid == "tensor_dim":
+        output = graph.call_function(torch.cat, ((sub, add), x))
+    elif invalid == "view_output":
+        output = left
+    elif use_aten:
+        joined = graph.call_function(torch.ops.aten.cat.default, ([sub, add], -1))
+        output = graph.call_function(torch.ops.aten.cat.default, ([joined, right], -1))
+    else:
+        joined = graph.call_function(torch.cat, ((sub, add),), {"dim": -1})
+        output = graph.call_function(torch.cat, ((joined, right),), {"dim": -1})
+    graph.output((output,))
+    return torch.fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("use_aten", [False, True])
+def test_fullgraph_replays_functional_unsqueeze_and_cat(use_aten):
+    compiled = torch.compile(_rotary_join_graph(use_aten), backend="jittor", fullgraph=True)
+    x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    y = torch.ones_like(x)
+    original = compiled(x, y)[0]
+    following = compiled(x + 1, y + 3)[0]
+    for a, b, out in ((x, y, original), (x + 1, y + 3, following)):
+        reference = torch.cat((a - b, a + b, b), dim=-1).unsqueeze(-2)
+        torch.testing.assert_close(out, reference, atol=0, rtol=0)
+        assert out.stride() == reference.stride()
+        assert out.untyped_storage().data_ptr() != a.untyped_storage().data_ptr()
+        assert out.untyped_storage().data_ptr() != b.untyped_storage().data_ptr()
+    assert compiled._graph_replay.stats == {"captured": 1, "replayed": 2, "rebuilt": 0, "graph": 0}
+
+
+@pytest.mark.parametrize(
+    ("invalid", "message"),
+    [("out", "without an out buffer"), ("tensor_dim", "static cat dimension"),
+     ("view_output", "independent storage")],
+)
+def test_fullgraph_refuses_unsupported_rotary_view_and_cat_routes(invalid, message):
+    with pytest.raises(RuntimeError, match=message):
+        torch.compile(_rotary_join_graph(False, invalid=invalid), backend="jittor", fullgraph=True)
