@@ -442,3 +442,51 @@ def test_fullgraph_does_not_admit_bfloat16_cache_arithmetic():
     with pytest.raises(RuntimeError, match="requires float32"):
         compiled(torch.ones(3, 2, dtype=torch.bfloat16), torch.tensor([0, 2]))
     assert compiled._graph_replay.stats["captured"] == 0
+
+
+def _rotary_slice_graph(cut, *, return_view=False, selector=None):
+    graph = torch.fx.Graph()
+    cache = graph.placeholder("cache")
+    positions = graph.placeholder("positions")
+    rows = graph.call_method("index_select", (cache, 0, positions))
+    prefix_selector = (Ellipsis, slice(None, cut)) if selector is None else selector
+    prefix = graph.call_function(operator.getitem, (rows, prefix_selector))
+    tail = graph.call_function(operator.getitem, (rows, (Ellipsis, slice(cut, None))))
+    output = graph.call_function(torch.cat, ((tail, prefix),), {"dim": -1})
+    graph.output(prefix if return_view else output)
+    return torch.fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("width", [128, 132])
+def test_fullgraph_replays_rotary_prefix_and_tail_slices(width):
+    compiled = torch.compile(_rotary_slice_graph(128), backend="jittor", fullgraph=True)
+    words = torch.arange(3 * width, dtype=torch.int16).reshape(3, width)
+    words[0, :3] = torch.tensor([-32768, 32705, 32640], dtype=torch.int16)
+    cache = words.view(torch.bfloat16)
+    for indices in ([2, 0], [1, 2]):
+        positions = torch.tensor(indices, dtype=torch.int64)
+        out = compiled(cache, positions)
+        selected = words.index_select(0, positions)
+        expected = torch.cat((selected[..., 128:], selected[..., :128]), dim=-1)
+        assert out.dtype == torch.bfloat16
+        assert torch.equal(out.view(torch.int16), expected)
+        assert out.is_contiguous()
+        assert out.untyped_storage().data_ptr() != cache.untyped_storage().data_ptr()
+    assert compiled._graph_replay.stats == {
+        "captured": 1, "replayed": 2, "rebuilt": 0, "graph": 0
+    }
+
+
+def test_fullgraph_rejects_returning_a_rotary_slice_view():
+    with pytest.raises(RuntimeError, match="independent storage"):
+        torch.compile(_rotary_slice_graph(128, return_view=True), backend="jittor", fullgraph=True)
+
+
+@pytest.mark.parametrize("selector", [
+    (Ellipsis, slice(None, None, 2)),
+    (slice(None), Ellipsis),
+    (Ellipsis, slice(-1, None)),
+])
+def test_fullgraph_rejects_other_rotary_slice_shapes(selector):
+    with pytest.raises(RuntimeError, match="unit-step final-dimension"):
+        torch.compile(_rotary_slice_graph(128, selector=selector), backend="jittor", fullgraph=True)

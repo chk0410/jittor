@@ -188,6 +188,22 @@ def _lower_fx(graph_module, torch):
             remapped[node] = graph.call_function(operator.getitem, (remapped[chunks], index))
             alias_outputs.add(node)
             continue
+        if node.op == "call_function" and node.target is operator.getitem:
+            if len(node.args) != 2:
+                raise RuntimeError("Jittor fullgraph requires a unit-step final-dimension slice")
+            value, selector = node.args
+            if (not isinstance(value, Node) or value not in remapped or value in shape_dimensions
+                    or not isinstance(selector, tuple) or len(selector) != 2
+                    or selector[0] is not Ellipsis or type(selector[1]) is not slice):
+                raise RuntimeError("Jittor fullgraph requires a unit-step final-dimension slice")
+            part = selector[1]
+            if (part.step is not None and (type(part.step) is not int or part.step != 1)
+                    or any(bound is not None and (type(bound) is not int or not 0 <= bound < 2**31)
+                           for bound in (part.start, part.stop))):
+                raise RuntimeError("Jittor fullgraph requires a unit-step final-dimension slice")
+            remapped[node] = graph.call_function(operator.getitem, (remapped[value], selector))
+            alias_outputs.add(node)
+            continue
         if node.op == "call_method" and node.target == "flatten":
             if (len(node.args) != 1 or not isinstance(node.args[0], Node)
                     or node.args[0] not in remapped or node.args[0].op != "placeholder"):
