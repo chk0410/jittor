@@ -2315,6 +2315,21 @@ def _api_cpu_get_cpu_capability():
     return 'DEFAULT'
 
 
+def _api_cpu_is_avx512_bf16_supported():
+    # Linux reports OS-enabled x86 features in the flags field. Use the
+    # intersection so an unpinned caller can safely migrate between CPUs.
+    try:
+        with open("/proc/cpuinfo", encoding="ascii", errors="replace") as info:
+            flags = []
+            for line in info:
+                field, separator, values = line.partition(":")
+                if separator and field.strip() == "flags":
+                    flags.append(values.split())
+    except OSError:
+        return False
+    return bool(flags) and all("avx512_bf16" in features for features in flags)
+
+
 def _api_mkldnn_is_available():
     return False
 

@@ -1,5 +1,7 @@
 """The import-time API surface torchao, transformers and peft touch."""
+import builtins
 import importlib
+import io
 import typing
 from types import SimpleNamespace
 
@@ -290,3 +292,31 @@ def test_empty_strided_materializes_layout_and_rejects_bad_arguments():
         torch.empty_strided((2,), (1 << 62,))
     with pytest.raises(TypeError):
         torch.empty_strided((2, 3), (1.5, 2))
+
+
+
+@pytest.mark.parametrize(
+    ("cpuinfo", "expected"),
+    [
+        ("flags: sse avx512_bf16\nflags: avx512_bf16 avx2", True),
+        ("flags: sse avx512_bf16\nflags: avx2", False),
+        ("flags: avx512_bf16_disabled", False),
+        ("Features: fp asimd bf16", False),
+        ("flags", False),
+        (None, False),
+    ],
+)
+def test_cpu_avx512_bf16_reports_actual_os_enabled_features(monkeypatch, cpuinfo, expected):
+    original_open = builtins.open
+
+    def open_cpuinfo(path, *args, **kwargs):
+        if path != "/proc/cpuinfo":
+            return original_open(path, *args, **kwargs)
+        if cpuinfo is None:
+            raise FileNotFoundError(path)
+        return io.StringIO(cpuinfo)
+
+    monkeypatch.setattr(builtins, "open", open_cpuinfo)
+    cpu = importlib.import_module("torch.cpu")
+    assert torch.cpu is cpu
+    assert cpu._is_avx512_bf16_supported() is expected

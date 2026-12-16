@@ -45,6 +45,7 @@ from .api import (
     _api_c_nn_avg_pool2d,
     _api_c_nn_avg_pool3d,
     _api_cpu_get_cpu_capability,
+    _api_cpu_is_avx512_bf16_supported,
     _api_cuda__is_in_bad_fork,
     _api_cuda_backend_enable_cudnn_sdp,
     _api_cuda_backend_flash_sdp_enabled,
@@ -325,6 +326,9 @@ def _install_cuda(g, registry=None):
         if _dev_ns == "mps":
             _mod.current_allocated_memory = getattr(
                 _mod, "current_allocated_memory", _api_mps_current_allocated_memory)
+        if _dev_ns == "cpu":
+            _mod._is_avx512_bf16_supported = getattr(
+                _mod, "_is_avx512_bf16_supported", _api_cpu_is_avx512_bf16_supported)
         _mod.is_available = getattr(_mod, "is_available", _api_mod_is_available)
         _mod.is_initialized = getattr(_mod, "is_initialized", _api_mod_is_initialized)
         _mod.device_count = getattr(_mod, "device_count", _api_mod_device_count)
