@@ -101,8 +101,21 @@ def compile(model=None, *args, **kwargs):
     eval modules use inference graph replay. Calls needing an external backward
     keep the original CUDA autograd graph;
     function replay requires no_grad inference or a complete backward inside
-    the call, with no differentiable caller inputs. Any other mode runs as written.
+    the call, with no differentiable caller inputs.
+
+    An explicit ``backend="jittor", fullgraph=True`` compiles a static subset
+    of CPU float32 arithmetic and refuses unsupported graphs or inputs.
     """
+    backend = kwargs.get("backend")
+    if type(backend) is str and backend == "jittor":
+        from ..strict_fullgraph import compile_static_cpu
+        if (args or kwargs.get("fullgraph") is not True
+                or kwargs.get("dynamic") not in (None, False)
+                or kwargs.get("mode") not in (None, "default")
+                or kwargs.get("options") not in (None, {})
+                or set(kwargs) - {"backend", "fullgraph", "dynamic", "mode", "options"}):
+            raise RuntimeError("The Jittor backend requires static fullgraph compilation")
+        return compile_static_cpu if model is None else compile_static_cpu(model)
     from ...stub_policy import unimplemented
     if kwargs.get("fullgraph"):
         unimplemented(
@@ -110,7 +123,6 @@ def compile(model=None, *args, **kwargs):
             "accept an unchecked single-graph assertion",
             "Drop fullgraph=True because Jittor runs each op through its own JIT.",
         )
-    backend = kwargs.get("backend")
     if backend not in _COMPILE_DEFAULT_BACKENDS:
         name = getattr(backend, "__name__", None) or repr(backend)
         unimplemented(

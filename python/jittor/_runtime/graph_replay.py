@@ -1409,6 +1409,27 @@ class GraphReplay:
             jt.flags.keep_graph = before
         return _rebuild(cap.template, outs)
 
+    def _call_strict(self, args, kwargs=None):
+        """Execute a checked functional graph without eager warm-up or fallback."""
+        if _core.graph_capture_active():
+            raise RuntimeError("Cannot compile a Jittor fullgraph inside device capture")
+        cap = self._capture
+        if cap is not None and self._stale(cap, args, kwargs) is not None:
+            self.invalidate()
+            cap = None
+        if cap is None:
+            self._refused = None
+            cap = self._capture_now(args, kwargs)
+            if cap is None:
+                raise RuntimeError("Jittor fullgraph capture failed: " +
+                                   (self._refused or "no graph was captured"))
+            self._capture = cap
+            self._graph_bytes = cap.graph_bytes
+            self.stats["captured"] += 1
+        result = self._replay_once(cap, args, kwargs)
+        self.stats["replayed"] += 1
+        return result
+
     def _eager(self, args, kwargs):
         self.stats["rebuilt"] += 1
         with _no_auto(), jt.no_grad():
