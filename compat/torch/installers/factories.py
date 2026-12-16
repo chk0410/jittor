@@ -1015,12 +1015,14 @@ def _native_generator(generator):
         return None
     context = get_install_context(jt)
     default = getattr(context.target_namespace, "default_generator", None)
+    cuda_defaults = getattr(context.target_namespace.cuda, "default_generators", ())
+    is_cuda_default = any(generator is item for item in cuda_defaults)
     native = getattr(generator, "_native", None)
-    if generator is not default and not isinstance(native, jt.Generator):
+    if generator is not default and not is_cuda_default and not isinstance(native, jt.Generator):
         raise TypeError("generator must be a torch.Generator")
     placement = jt.core._current_tensor_placement()
     backend, ordinal = placement if placement is not None else (0, 0)
-    selected = str(getattr(native, "device", "cpu"))
+    selected = str(generator.device if is_cuda_default else getattr(native, "device", "cpu"))
     kind = selected.split(":", 1)[0]
     expected = "cpu" if backend == 0 else "cuda" if backend == 1 else "unsupported"
     if kind != expected:

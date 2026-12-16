@@ -146,3 +146,117 @@ def test_seed_actually_reseeds():
     torch.cuda.manual_seed(11)
     torch.cuda.seed()
     assert torch.cuda.initial_seed() != 11
+
+
+def test_cuda_init_refuses_missing_backend_without_publishing_generators(monkeypatch):
+    from jittor.compat.torch.installers.cuda import api
+
+    monkeypatch.setattr(jt.core, "registered_backends", lambda: ("cpu",))
+    monkeypatch.setattr(torch.cuda, "default_generators", ())
+    with pytest.raises(AssertionError, match="not compiled with CUDA"):
+        torch.cuda.init()
+    assert torch.cuda.default_generators == ()
+    assert api._cuda_runtime().init_pid is None
+
+
+def test_cuda_init_refuses_hidden_devices_without_publishing_generators(monkeypatch):
+    monkeypatch.setattr(jt.core, "registered_backends", lambda: ("cpu", "cuda"))
+    monkeypatch.setattr(torch.cuda, "default_generators", ())
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with pytest.raises(RuntimeError, match="No CUDA GPUs"):
+        torch.cuda.init()
+    assert torch.cuda.default_generators == ()
+
+
+def test_cuda_defaults_publish_only_after_init_and_flashinfer_reads_real_cursor(monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from jittor.compat.torch.installers.cuda import api
+
+    # The test isolates the public CPU byte protocol and initializer transaction.
+    # The physical same-device RNG contract is covered by the CUDA case below.
+    states = [(100, 4), ((1 << 64) - 5, 16)]
+    calls = []
+
+    class RngBackend:
+        def curand_generator_seed(self, index):
+            return states[index][0]
+
+        def curand_generator_offset(self, index):
+            return states[index][1]
+
+        def curand_restore_state(self, index, seed, offset):
+            states[index] = (seed, offset)
+
+    def initialize_backend():
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("native RNG initialization failed")
+        return RngBackend()
+
+    monkeypatch.setattr(api._cuda_runtime(), "init_pid", None)
+    monkeypatch.setattr(jt.core, "registered_backends", lambda: ("cpu", "cuda"))
+    monkeypatch.setattr(jt.core, "backend_device_count", lambda backend: 2)
+    monkeypatch.setattr(jt, "current_device", lambda: 1)
+    monkeypatch.setattr(jt, "sync_all", lambda *args: None)
+    monkeypatch.setattr(api, "_curand", initialize_backend)
+    monkeypatch.setattr(torch.cuda, "default_generators", ())
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    flags = jt.flags.use_cuda
+    with pytest.raises(RuntimeError, match="native RNG initialization failed"):
+        torch.cuda.init()
+    assert torch.cuda.default_generators == ()
+    assert api._cuda_runtime().init_pid is None
+    torch.cuda.init()
+    defaults = torch.cuda.default_generators
+    torch.cuda.init()
+    assert len(calls) == 2 and defaults is torch.cuda.default_generators
+    assert jt.flags.use_cuda == flags
+    assert torch.cuda.is_initialized()
+    assert [str(g.device) for g in defaults] == ["cuda:0", "cuda:1"]
+    assert all(isinstance(g, torch.Generator) for g in defaults)
+    gen = defaults[1]
+    seed, offset = gen.get_state().view(torch.int64)
+    assert (int(seed), int(offset)) == (-5, 16)
+    offset += 12
+    gen.set_state(torch.tensor([seed, offset], dtype=torch.int64, device="cpu").view(torch.uint8))
+    assert states == [(100, 4), ((1 << 64) - 5, 28)]
+    assert gen.initial_seed() == (1 << 64) - 5
+    with pytest.raises(ValueError, match="nonnegative"):
+        gen.set_state(torch.tensor([123, -4], dtype=torch.int64, device="cpu").view(torch.uint8))
+    assert states[1] == ((1 << 64) - 5, 28)
+    pid = os.getpid()
+    monkeypatch.setattr(api, "os", SimpleNamespace(getpid=lambda: pid + 1))
+    assert not torch.cuda.is_initialized()
+    with pytest.raises(RuntimeError, match="forked subprocess"):
+        torch.cuda.init()
+    with pytest.raises(RuntimeError, match="forked subprocess"):
+        gen.get_state()
+
+
+@_cuda_rng
+def test_explicit_cuda_init_preserves_and_updates_actual_per_device_rng():
+    device = torch.cuda.current_device()
+    torch.cuda.manual_seed(71)
+    original = torch.cuda.get_rng_state()
+    torch.cuda.init()
+    defaults = torch.cuda.default_generators
+    torch.cuda.init()
+    assert torch.cuda.default_generators is defaults
+    assert len(defaults) == torch.cuda.device_count()
+    generator = defaults[device]
+    assert torch.equal(original, torch.cuda.get_rng_state())
+    seed, offset = generator.get_state().view(torch.int64)
+    assert (int(seed), int(offset)) == (71, 0)
+    offset += 12
+    generator.set_state(torch.tensor([seed, offset], dtype=torch.int64, device="cpu").view(torch.uint8))
+    backend = jt.compile_extern.curand
+    assert backend.curand_generator_offset(device) == 12
+    input_state = torch.cuda.get_rng_state()
+    expected = torch.rand(8, device=generator.device)
+    torch.cuda.set_rng_state(input_state)
+    actual = torch.rand(8, device=generator.device, generator=generator)
+    assert torch.equal(actual, expected)
+    assert backend.curand_generator_offset(device) == 20

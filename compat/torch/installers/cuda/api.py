@@ -7,6 +7,7 @@ existing behavior and have explicit fidelity records.
 
 import contextlib
 import itertools
+import os
 import threading
 import types as _types
 
@@ -397,8 +398,9 @@ class CudaRuntimeState:
             jt.core._invalidate_frontend_policies()
 
     def __init__(self):
-        import os
         self.stream_state = threading.local()
+        self.init_lock = threading.RLock()
+        self.init_pid = None
         #: One logical default stream per device ordinal (see _device_stream).
         self.device_default_streams = {}
         #: Sampled live-byte high-water mark per device ordinal.
@@ -1566,12 +1568,43 @@ def _api_cuda_can_device_access_peer(device, peer_device):
     return bool(out.value)
 
 
+def _api_cuda_init():
+    """Initialize the CUDA facade over the existing native device RNG owners."""
+    cuda = _cuda_target().cuda
+    runtime = _cuda_runtime()
+    if _api_cuda__is_in_bad_fork():
+        raise RuntimeError("Cannot re-initialize CUDA in a forked subprocess; use spawn")
+    with runtime.init_lock:
+        if cuda.default_generators or runtime.init_pid is not None:
+            return
+        if "cuda" not in jt.core.registered_backends():
+            raise AssertionError("Jittor not compiled with CUDA enabled")
+        count = 0 if _cuda_visible_devices_empty() else jt.core.backend_device_count("cuda")
+        if not count:
+            raise RuntimeError("No CUDA GPUs are available")
+        jt.graph_replay_barrier("CUDA initialization requires the native CUDA runtime")
+        from ...generator import Generator
+        runtime.init_pid = os.getpid()
+        try:
+            # Query the bound CUDA device and the actual RNG backend. Do not
+            # enable CUDA as the default tensor placement, draw, or reseed.
+            if not 0 <= jt.current_device() < count:
+                raise RuntimeError("Could not initialize the current CUDA device")
+            _curand()
+            cuda.default_generators = tuple(Generator._from_global_cuda(i) for i in range(count))
+        except BaseException:
+            runtime.init_pid = None
+            raise
+
+
 def _api_cuda_is_initialized(*a, **k):
-    return bool(is_available() and getattr(jt.flags, 'use_cuda', 0))
+    return not _api_cuda__is_in_bad_fork() and bool(
+        _cuda_target().cuda.default_generators or (is_available() and getattr(jt.flags, 'use_cuda', 0)))
 
 
 def _api_cuda__is_in_bad_fork(*a, **k):
-    return False
+    pid = _cuda_runtime().init_pid
+    return pid is not None and pid != os.getpid()
 
 
 def _api_cuda_synchronize(device=None, *a, **k):

@@ -61,6 +61,7 @@ from .api import (
     _api_cuda_get_device_properties,
     _api_cuda_get_rng_state,
     _api_cuda_get_rng_state_all,
+    _api_cuda_init,
     _api_cuda_initial_seed,
     _api_cuda_ipc_collect,
     _api_cuda_is_bf16_supported,
@@ -184,6 +185,8 @@ def _install_cuda(g, registry=None):
     cuda.device = _CudaDeviceContext
 
     cuda.device_of = _CudaDeviceOf
+    cuda.default_generators = ()
+    cuda.init = _api_cuda_init
     cuda.is_initialized = _api_cuda_is_initialized
     cuda._is_in_bad_fork = _api_cuda__is_in_bad_fork
     # Match PyTorch's empty_cache() as a memory hint instead of a forced

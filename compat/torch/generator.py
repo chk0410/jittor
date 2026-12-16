@@ -1,6 +1,7 @@
 """Torch generator handles over the native CPU and CUDA stream owners."""
 
 import builtins as _builtins
+import struct
 
 import jittor as jt
 import numpy as np
@@ -12,8 +13,9 @@ from .types import device as _device
 class Generator:
     """Torch API over the existing native CPU engine or CUDA Philox stream.
 
-    State bytes identify this native implementation, not PyTorch or the former
-    NumPy-backed shim. A foreign snapshot is refused rather than reseeded.
+    Standalone generators keep native state snapshots. Default CUDA handles
+    expose the device seed and cursor for external kernels. The CUDA facade's
+    checkpoint API owns a separate, versioned state format.
     """
 
     def __init__(self, device=None):
@@ -42,12 +44,32 @@ class Generator:
         result._native = None
         return result
 
+    @classmethod
+    def _from_global_cuda(cls, index):
+        # This handle shares the actual default device stream. A privately
+        # constructed Generator would own a different native RNG cursor.
+        result = cls.__new__(cls)
+        result.device = _device("cuda", index)
+        result._native = None
+        return result
+
+    def _cuda_default_backend(self):
+        from .installers.cuda.api import _api_cuda__is_in_bad_fork, _curand
+        if _api_cuda__is_in_bad_fork():
+            raise RuntimeError("Cannot use a CUDA Generator in a forked subprocess; use spawn")
+        jt.graph_replay_barrier("CUDA Generator state is accessed on the host")
+        jt.sync_all(True)
+        return _curand()
+
     def manual_seed(self, seed):
         from .installers.core import _normalize_seed
         seed = _normalize_seed(seed, integer=True)
         if self._native is None:
-            from .installers.core import _manual_seed_cpu
-            _manual_seed_cpu(seed)
+            if self.device.type == "cuda":
+                self._cuda_default_backend().curand_restore_state(self.device.index, seed, 0)
+            else:
+                from .installers.core import _manual_seed_cpu
+                _manual_seed_cpu(seed)
             return self
         # The native handle stores an int64 bit pattern; CUDA consumes uint64.
         signed = seed if seed < (1 << 63) else seed - (1 << 64)
@@ -58,18 +80,27 @@ class Generator:
     def get_state(self):
         from .context import get_install_context
         if self._native is None:
-            from .installers.core import _get_rng_state
-            return _get_rng_state()
-        # CPU draws advance on execution; include every lazily issued draw.
-        jt.sync_all(True)
-        payload = (self._native._get_cpu_rng_state() if self.device.type == "cpu"
-                   else self._native.get_state()).encode("ascii")
+            if self.device.type == "cpu":
+                from .installers.core import _get_rng_state
+                return _get_rng_state()
+            # The CUDA facade's default Generator exposes the seed and cursor
+            # consumed by external kernels. torch.cuda.get_rng_state keeps its
+            # separately tagged native checkpoint format.
+            backend = self._cuda_default_backend()
+            index = self.device.index
+            payload = struct.pack("<Qq", backend.curand_generator_seed(index),
+                                  backend.curand_generator_offset(index))
+        else:
+            # Draws advance on execution; include every lazily issued draw.
+            jt.sync_all(True)
+            payload = (self._native._get_cpu_rng_state() if self.device.type == "cpu"
+                       else self._native.get_state()).encode("ascii")
         owner = get_install_context(jt).target_namespace
         return owner.tensor(np.frombuffer(payload, dtype=np.uint8).copy(),
                             dtype=owner.uint8, device="cpu")
 
     def set_state(self, state):
-        if self._native is None:
+        if self._native is None and self.device.type == "cpu":
             from .installers.core import _set_rng_state
             _set_rng_state(state)
             return self
@@ -77,8 +108,17 @@ class Generator:
             raise TypeError("Generator state must be a CPU ByteTensor")
         if len(state.shape) != 1 or state.device.type != "cpu":
             raise TypeError("Generator state must be a one-dimensional CPU ByteTensor")
+        raw = state.numpy().tobytes()
+        if self._native is None:
+            if len(raw) != struct.calcsize("<Qq"):
+                raise ValueError("CUDA default Generator state must hold a seed and offset")
+            seed, offset = struct.unpack("<Qq", raw)
+            if offset < 0:
+                raise ValueError("CUDA RNG offset must be nonnegative")
+            self._cuda_default_backend().curand_restore_state(self.device.index, seed, offset)
+            return self
         try:
-            payload = state.numpy().tobytes().decode("ascii")
+            payload = raw.decode("ascii")
         except UnicodeDecodeError as error:
             raise ValueError("Generator state is not a native stream snapshot") from error
         jt.sync_all(True)
@@ -96,6 +136,8 @@ class Generator:
 
     def initial_seed(self):
         if self._native is None:
+            if self.device.type == "cuda":
+                return int(self._cuda_default_backend().curand_generator_seed(self.device.index))
             return int(jt.core.rng_initial_seed("cpu"))
         return int(self._native.initial_seed()) & ((1 << 64) - 1)
 
