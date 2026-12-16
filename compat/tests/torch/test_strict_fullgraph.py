@@ -128,3 +128,36 @@ def test_fullgraph_rejects_a_view_output_and_opaque_fx_calls():
     graph.output(graph.call_method("sin", (x,)))
     with pytest.raises(RuntimeError, match="cannot lower FX node"):
         torch.compile(torch.fx.GraphModule({}, graph), backend="jittor", fullgraph=True)
+
+
+def _metadata_view_graph(*, return_view=False, use_data_as_shape=False):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    width = x if use_data_as_shape else graph.call_function(torch.ops.aten.sym_size.int, (x, -1))
+    left = graph.call_method("view", (x, -1, width))
+    right = graph.call_function(torch.ops.aten.reshape.default, (x, (-1, width)))
+    value = left if return_view else graph.call_function(torch.ops.aten.mul.Tensor, (left, right))
+    graph.output(value)
+    return torch.fx.GraphModule({}, graph)
+
+
+def test_fullgraph_replays_views_using_only_guarded_tensor_shape():
+    program = _metadata_view_graph()
+    compiled = torch.compile(program, backend="jittor", fullgraph=True)
+    a = torch.arange(6, dtype=torch.float32).view(2, 3)
+    b = torch.arange(8, dtype=torch.float32).view(2, 4)
+    first = compiled(a)
+    torch.testing.assert_close(first, program(a))
+    torch.testing.assert_close(compiled(a + 1), program(a + 1))
+    torch.testing.assert_close(compiled(b), program(b))
+    torch.testing.assert_close(first, program(a))
+    assert compiled._graph_replay.stats == {
+        "captured": 2, "replayed": 3, "rebuilt": 0, "graph": 0
+    }
+
+
+def test_fullgraph_rejects_metadata_views_that_escape_or_depend_on_tensor_data():
+    with pytest.raises(RuntimeError, match="independent storage"):
+        torch.compile(_metadata_view_graph(return_view=True), backend="jittor", fullgraph=True)
+    with pytest.raises(RuntimeError, match="static reshape"):
+        torch.compile(_metadata_view_graph(use_data_as_shape=True), backend="jittor", fullgraph=True)

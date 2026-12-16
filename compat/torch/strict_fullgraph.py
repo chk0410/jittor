@@ -88,6 +88,8 @@ def _lower_fx(graph_module, torch):
     )
     graph = Graph()
     remapped = {}
+    shape_dimensions = set()
+    alias_outputs = set()
     parameters = []
     for node in graph_module.graph.nodes:
         if node.op == "placeholder" and not node.args and not node.kwargs:
@@ -96,27 +98,51 @@ def _lower_fx(graph_module, torch):
             continue
         if node.op == "output" and len(node.args) == 1:
             output = remapped.get(node.args[0]) if isinstance(node.args[0], Node) else None
-            if output is not None and output.op == "call_function" and output.target is not aten.reshape.default:
+            if (output is not None and output.op == "call_function"
+                    and node.args[0] not in alias_outputs
+                    and node.args[0] not in shape_dimensions):
                 graph.output(output)
                 return inspect.Signature(parameters), _public_graph_module_class()({}, graph)
             raise RuntimeError("Jittor fullgraph requires an arithmetic output with independent storage")
-        if node.op != "call_function" or node.kwargs:
-            raise RuntimeError("Jittor fullgraph cannot lower FX node " + node.op)
-        if node.target is aten.reshape.default:
-            if len(node.args) != 2:
-                raise RuntimeError("Jittor fullgraph requires a static reshape")
-            value, shape = node.args
-            if (not isinstance(value, Node) or value not in remapped
-                    or not isinstance(shape, (list, tuple))
-                    or any(type(dim) is not int or dim < -1 or dim == 0 for dim in shape)
-                    or shape.count(-1) > 1):
-                raise RuntimeError("Jittor fullgraph requires a static reshape")
-            remapped[node] = graph.call_function(aten.reshape.default, (remapped[value], tuple(shape)))
+        if node.kwargs:
+            raise RuntimeError("Jittor fullgraph cannot lower keyword arguments")
+        if node.op == "call_function" and node.target is aten.sym_size.int:
+            if (len(node.args) != 2 or not isinstance(node.args[0], Node)
+                    or node.args[0] not in remapped or node.args[0] in shape_dimensions
+                    or type(node.args[1]) is not int):
+                raise RuntimeError("Jittor fullgraph requires a Tensor and static dimension for sym_size")
+            remapped[node] = graph.call_function(aten.sym_size.int, (remapped[node.args[0]], node.args[1]))
+            shape_dimensions.add(node)
             continue
+        is_reshape = node.op == "call_function" and node.target is aten.reshape.default
+        is_view = node.op == "call_method" and node.target == "view"
+        if is_reshape or is_view:
+            if not node.args:
+                raise RuntimeError("Jittor fullgraph requires a static reshape")
+            value, *shape = node.args
+            if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+                shape = shape[0]
+            elif is_reshape:
+                raise RuntimeError("Jittor fullgraph requires a static reshape")
+            if (not isinstance(value, Node) or value not in remapped or value in shape_dimensions
+                    or any(not (type(dim) is int and dim >= -1 and dim != 0)
+                           and not (isinstance(dim, Node) and dim in shape_dimensions)
+                           for dim in shape)
+                    or sum(type(dim) is int and dim == -1 for dim in shape) > 1):
+                raise RuntimeError("Jittor fullgraph requires a static reshape")
+            dimensions = tuple(remapped[dim] if isinstance(dim, Node) else dim for dim in shape)
+            if is_view:
+                remapped[node] = graph.call_method("view", (remapped[value], dimensions))
+            else:
+                remapped[node] = graph.call_function(aten.reshape.default, (remapped[value], dimensions))
+            alias_outputs.add(node)
+            continue
+        if node.op != "call_function":
+            raise RuntimeError("Jittor fullgraph cannot lower FX node " + node.op)
         for target, op, count in arithmetic:
             if node.target is target or node.target is op:
                 if (len(node.args) != count or any(not isinstance(arg, Node) or arg not in remapped
-                                                   for arg in node.args)):
+                                                   or arg in shape_dimensions for arg in node.args)):
                     raise RuntimeError("Jittor fullgraph requires Tensor FX arithmetic operands")
                 remapped[node] = graph.call_function(op, tuple(remapped[arg] for arg in node.args))
                 break
