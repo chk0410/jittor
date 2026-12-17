@@ -1,6 +1,8 @@
 """Module-level utility APIs; installation only publishes their namespace."""
 import collections.abc as _collections_abc
 import operator as _operator
+from threading import RLock as _RLock
+import warnings as _warnings
 import weakref as _weakref
 from collections import OrderedDict, defaultdict
 import json
@@ -1339,23 +1341,51 @@ def _api_pytree_tree_leaves(x):
     return _tree_flatten(x)[0]
 
 
+_PYTREE_REGISTRY_LOCK = _RLock()
+
+
+def _register_pytree_node(cls, flatten_fn, unflatten_fn, serialized_type_name,
+                          to_dumpable_context, from_dumpable_context, flatten_with_keys_fn,
+                          *, replace_existing):
+    nodes = _utilities_context().state["pytree_nodes"]
+    with _PYTREE_REGISTRY_LOCK:
+        if cls in nodes and not replace_existing:
+            raise ValueError(str(cls) + " is already registered as a pytree node")
+        if not callable(flatten_fn) or not callable(unflatten_fn):
+            raise TypeError("Pytree flatten and unflatten functions must be callable")
+        if (to_dumpable_context is None) != (from_dumpable_context is None):
+            raise ValueError("Both context serialization callbacks must be provided together")
+        if cls in nodes:
+            _warnings.warn(f"{cls} is already registered as pytree node. Overwriting the previous registration.",
+                           stacklevel=3)
+        node = _NodeDef(flatten_fn, unflatten_fn, flatten_with_keys_fn)
+        node.serialized_type_name = serialized_type_name
+        node.to_dumpable_context = to_dumpable_context
+        node.from_dumpable_context = from_dumpable_context
+        nodes[cls] = node
+
+
 def _api_pytree_register_pytree_node(
         cls, flatten_fn, unflatten_fn, *, serialized_type_name=None,
         to_dumpable_context=None, from_dumpable_context=None,
         flatten_with_keys_fn=None):
-    nodes = _utilities_context().state["pytree_nodes"]
-    if cls in nodes:
-        raise ValueError(str(cls) + " is already registered as a pytree node")
-    if not callable(flatten_fn) or not callable(unflatten_fn):
-        raise TypeError("Pytree flatten and unflatten functions must be callable")
-    if (to_dumpable_context is None) != (from_dumpable_context is None):
-        raise ValueError("Both context serialization callbacks must be provided together")
-    node = _NodeDef(flatten_fn, unflatten_fn, flatten_with_keys_fn)
-    # Keep serialization identity and context conversion with the node.
-    node.serialized_type_name = serialized_type_name
-    node.to_dumpable_context = to_dumpable_context
-    node.from_dumpable_context = from_dumpable_context
-    nodes[cls] = node
+    return _register_pytree_node(cls, flatten_fn, unflatten_fn, serialized_type_name,
+                                to_dumpable_context, from_dumpable_context, flatten_with_keys_fn,
+                                replace_existing=False)
+
+
+def _api_pytree__private_register_pytree_node(
+        cls, flatten_fn, unflatten_fn, *, serialized_type_name=None,
+        to_dumpable_context=None, from_dumpable_context=None,
+        flatten_with_keys_fn=None):
+    return _register_pytree_node(cls, flatten_fn, unflatten_fn, serialized_type_name,
+                                to_dumpable_context, from_dumpable_context, flatten_with_keys_fn,
+                                replace_existing=True)
+
+
+def _api_pytree__deregister_pytree_node(cls):
+    with _PYTREE_REGISTRY_LOCK:
+        del _utilities_context().state["pytree_nodes"][cls]
 
 
 def _api_pytree__register_pytree_node(*args, **kwargs):
@@ -1706,6 +1736,8 @@ def install(ctx):
         _pytree.tree_leaves = _api_pytree_tree_leaves
         _pytree.register_pytree_node = _api_pytree_register_pytree_node
         _pytree._register_pytree_node = _api_pytree__register_pytree_node
+        _pytree._private_register_pytree_node = _api_pytree__private_register_pytree_node
+        _pytree._deregister_pytree_node = _api_pytree__deregister_pytree_node
         _pytree.register_constant = _api_pytree_register_constant
         _modules["torch.utils._pytree"] = _pytree
     g.utils._pytree = _modules["torch.utils._pytree"]

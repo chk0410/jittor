@@ -35,6 +35,7 @@ from ..fx import (
     _LazyGraphCodegen, _force_skip_lazy_graph_module, _make_graph_module,
     _public_graph_module_class, _use_lazy_graph_module,
 )
+from ..fx.graph_pickling import GraphPickler, Options as _GraphPicklerOptions
 from ..fx.split import split_module
 from .factories import _install_empty_like
 
@@ -1683,6 +1684,14 @@ def install(ctx):
     _fx.passes = _fx_passes
     _modules["torch.fx.passes"] = _fx_passes
     _modules["torch.fx.passes.split_module"] = _fx_split_module
+    _fx_graph_pickler = _types2.ModuleType("torch.fx._graph_pickler")
+    _fx_graph_pickler.GraphPickler = GraphPickler
+    _fx_graph_pickler.Options = _GraphPicklerOptions
+    _fx._graph_pickler = _fx_graph_pickler
+    _modules["torch.fx._graph_pickler"] = _fx_graph_pickler
+    register_fidelity(
+        "torch.fx._graph_pickler.GraphPickler", GraphPickler, Fidelity.APPROXIMATE,
+        "Serializes checked FX graphs and static example metadata with explicit content and loader boundaries.")
     register_fidelity(
         "torch.fx.passes.split_module.split_module", split_module, Fidelity.APPROXIMATE,
         "Partitions ordered FX graphs with wired submodule inputs, outputs and example metadata.")
