@@ -723,3 +723,68 @@ def test_fullgraph_gdn_rejects_zero_shape_derived_split_and_recovers():
     qkv, z = compiled(data, 8, 16, 1, 4)
     assert qkv.shape == (2, 32)
     assert z.shape == (2, 4, 4)
+
+
+def _gdn_qwen35_alias_graph(*, make_copy=False):
+    fx = _gdn_symbolic_split_graph("method")
+    graph = fx.graph
+    return_node = next(node for node in graph.nodes if node.op == "output")
+    qkv_copy, z_copy = return_node.args[0]
+    qkv, z = qkv_copy.args[0], z_copy.args[0]
+    with graph.inserting_before(return_node):
+        ba = graph.placeholder("ba")
+        ba_chunks = graph.call_method("chunk", (ba, 2, -1))
+        b = graph.call_function(operator.getitem, (ba_chunks, 0))
+        a = graph.call_function(operator.getitem, (ba_chunks, 1))
+    return_node.args = ((qkv_copy if make_copy else qkv, z, b, a),)
+    if not make_copy:
+        graph.erase_node(qkv_copy)
+    graph.erase_node(z_copy)
+    return torch.fx.GraphModule({}, graph)
+
+
+def test_gdn_static_view_outputs_preserve_one_storage_per_source():
+    program = _gdn_qwen35_alias_graph()
+    compiled = torch.compile(program, backend="jittor", fullgraph=True,
+                             options={"static_view_outputs": True})
+    records = []
+    for tokens in (2, 5):
+        qkvz = torch.arange(tokens * 48, dtype=torch.bfloat16).reshape(tokens, 48)
+        ba = torch.arange(tokens * 8, dtype=torch.bfloat16).reshape(tokens, 8)
+        qkv, z, b, a = compiled(qkvz, 8, 16, 1, 4, ba)
+        reference = (qkvz[:, :32], qkvz[:, 32:].view(tokens, 4, 4), ba[:, :4], ba[:, 4:])
+        for result, expected in zip((qkv, z, b, a), reference):
+            assert torch.equal(result, expected)
+            assert result.stride() == expected.stride()
+            assert result.storage_offset() == expected.storage_offset()
+            assert result.untyped_storage().data_ptr() == expected.untyped_storage().data_ptr()
+        records.append((qkv, qkvz))
+        assert (qkv.stride(), z.stride(), b.stride(), a.stride()) == ((48, 1), (48, 4, 1), (8, 1), (8, 1))
+        qkv[0, 1].fill_(-17)
+        assert qkvz[0, 1].item() == -17
+        ba[0, 4].fill_(123)
+        assert a[0, 0].item() == 123
+    assert tuple(records[0][0].shape) == (2, 32)
+    assert records[0][0].untyped_storage().data_ptr() == records[0][1].untyped_storage().data_ptr()
+
+
+def test_gdn_default_strict_compiler_still_rejects_escaping_aliases():
+    program = _gdn_qwen35_alias_graph()
+    with pytest.raises(RuntimeError, match="independent storage"):
+        torch.compile(program, backend="jittor", fullgraph=True)
+
+
+def test_gdn_static_view_outputs_refuse_a_graph_that_copies_data():
+    program = _gdn_qwen35_alias_graph(make_copy=True)
+    with pytest.raises(RuntimeError, match="requires only input-backed views"):
+        torch.compile(program, backend="jittor", fullgraph=True,
+                      options={"static_view_outputs": True})
+
+
+def test_symbolic_trace_keeps_explicit_integer_shape_placeholder_type():
+    def forward(value: torch.Tensor, groups: int):
+        return value.view(groups, -1)
+
+    traced = torch.fx.symbolic_trace(forward)
+    placeholders = {node.target: node.type for node in traced.graph.nodes if node.op == "placeholder"}
+    assert placeholders == {"value": torch.Tensor, "groups": int}

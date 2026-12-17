@@ -514,8 +514,11 @@ class Tracer(object):
             if parameter.name in concrete_args:
                 proxy_args.append(concrete_args[parameter.name])
             else:
+                annotation = parameter.annotation
+                if annotation is inspect.Parameter.empty:
+                    annotation = None
                 proxy_args.append(self.create_proxy(
-                    "placeholder", parameter.name, (), {}))
+                    "placeholder", parameter.name, (), {}, type_expr=annotation))
 
         call_args = ([self.root] if is_module else []) + proxy_args
         try:

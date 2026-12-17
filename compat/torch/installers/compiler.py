@@ -110,13 +110,20 @@ def compile(model=None, *args, **kwargs):
     backend = kwargs.get("backend")
     if type(backend) is str and backend == "jittor":
         from ..strict_fullgraph import compile_static_cpu
+        options = kwargs.get("options")
+        view_outputs = (type(options) is dict and len(options) == 1
+                        and options.get("static_view_outputs") is True)
         if (args or kwargs.get("fullgraph") is not True
                 or kwargs.get("dynamic") not in (None, False)
                 or kwargs.get("mode") not in (None, "default")
-                or kwargs.get("options") not in (None, {})
+                or (options not in (None, {}) and not view_outputs)
                 or set(kwargs) - {"backend", "fullgraph", "dynamic", "mode", "options"}):
             raise RuntimeError("The Jittor backend requires static fullgraph compilation")
-        return compile_static_cpu if model is None else compile_static_cpu(model)
+
+        def compile_fx_or_function(value):
+            return compile_static_cpu(value, view_outputs=view_outputs)
+
+        return compile_fx_or_function if model is None else compile_fx_or_function(model)
     from ...stub_policy import unimplemented
     if kwargs.get("fullgraph"):
         unimplemented(
