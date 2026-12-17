@@ -490,3 +490,78 @@ def test_fullgraph_rejects_returning_a_rotary_slice_view():
 def test_fullgraph_rejects_other_rotary_slice_shapes(selector):
     with pytest.raises(RuntimeError, match="unit-step final-dimension"):
         torch.compile(_rotary_slice_graph(128, selector=selector), backend="jittor", fullgraph=True)
+
+
+def _bounded_layout_graph(size, stride, offset, *, aten=False, escape=False):
+    graph = torch.fx.Graph()
+    source = graph.placeholder("source")
+    if aten:
+        viewed = graph.call_function(torch.ops.aten.as_strided.default, (source, size, stride, offset))
+    else:
+        viewed = graph.call_function(
+            torch.as_strided, (source, size, stride), {"storage_offset": offset})
+    result = graph.call_function(torch.cat, ((viewed, viewed), -1))
+    graph.output(viewed if escape else result)
+    return torch.fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("aten", [False, True])
+def test_fullgraph_replays_bounded_noncontiguous_layout_reads(aten):
+    size, stride, offset = (2, 3), (1, 2), 1
+    compiled = torch.compile(_bounded_layout_graph(size, stride, offset, aten=aten),
+                             backend="jittor", fullgraph=True)
+    saved = None
+    for multiplier in (1, 3):
+        values = torch.arange(8, dtype=torch.float32) * multiplier
+        expected = values.as_strided(size, stride, offset)
+        result = compiled(values)
+        torch.testing.assert_close(result, torch.cat((expected, expected), -1), atol=0, rtol=0)
+        assert result.is_contiguous()
+        assert result.untyped_storage().data_ptr() != values.untyped_storage().data_ptr()
+        if saved is None:
+            saved = result
+    torch.testing.assert_close(saved, torch.tensor([[1., 3., 5., 1., 3., 5.],
+                                                   [2., 4., 6., 2., 4., 6.]]))
+    assert compiled._graph_replay.stats == {
+        "captured": 1, "replayed": 2, "rebuilt": 0, "graph": 0
+    }
+
+
+def test_fullgraph_layout_bounds_use_the_input_span_and_allow_recovery():
+    compiled = torch.compile(_bounded_layout_graph((2, 2), (1, 2), 1),
+                             backend="jittor", fullgraph=True)
+    # The physical Storage has eight words, but replay only owns the first four
+    # logical input words. A layout that reads beyond those words is unsupported.
+    values = torch.arange(8, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="exceeds the logical input span"):
+        compiled(values[:4])
+    assert compiled._graph_replay.stats["replayed"] == 0
+    result = compiled(values)
+    torch.testing.assert_close(result, torch.tensor([[1., 3., 1., 3.],
+                                                    [2., 4., 2., 4.]]))
+
+
+@pytest.mark.parametrize("size,stride,offset", [
+    ((2, 3), (1,), 0), ((2, 3), (-1, 2), 1), ((2, 3), (1, 2), -1),
+])
+def test_fullgraph_refuses_invalid_literal_layout(size, stride, offset):
+    with pytest.raises(RuntimeError, match="nonnegative integer layout"):
+        torch.compile(_bounded_layout_graph(size, stride, offset), backend="jittor", fullgraph=True)
+
+
+def test_fullgraph_refuses_to_return_the_strided_alias():
+    with pytest.raises(RuntimeError, match="independent storage"):
+        torch.compile(_bounded_layout_graph((2, 3), (1, 2), 1, escape=True),
+                      backend="jittor", fullgraph=True)
+
+
+def test_fullgraph_strided_bfloat16_layout_preserves_words():
+    graph = _bounded_layout_graph((2, 3), (1, 2), 1)
+    compiled = torch.compile(graph, backend="jittor", fullgraph=True)
+    bits = torch.tensor([0, -32768, 32705, -59, 32640, -128, 16256, 1], dtype=torch.int16)
+    values = bits.view(torch.bfloat16)
+    result = compiled(values)
+    expected = bits.as_strided((2, 3), (1, 2), 1)
+    assert result.dtype == torch.bfloat16
+    assert torch.equal(result.view(torch.int16), torch.cat((expected, expected), -1))
+    assert compiled._graph_replay.stats["replayed"] == 1

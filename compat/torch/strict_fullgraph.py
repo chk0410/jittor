@@ -38,6 +38,16 @@ def _select_cache_rows(cache, positions):
     return cache.index_select(0, positions)
 
 
+def _read_strided_input(value, size, stride, offset):
+    import torch
+
+    # Capture snapshots the logical dense input, including when its caller
+    # passed a view that happens to own a larger backing Storage.
+    if all(size) and offset + sum((dim - 1) * step for dim, step in zip(size, stride)) >= value.numel():
+        raise RuntimeError("Jittor fullgraph layout exceeds the logical input span")
+    return torch.as_strided(value, size, stride, offset)
+
+
 def _lower(function):
     body = function.__func__ if type(function) is MethodType else function
     if type(body) is not FunctionType or body.__closure__:
@@ -104,6 +114,7 @@ def _lower_fx(graph_module, torch):
     flattened_positions = {}
     row_selections = {}
     chunk_sequences = set()
+    uses_strided_input = False
     uses_linear = False
     for node in graph_module.graph.nodes:
         if node.op == "placeholder" and not node.args and not node.kwargs:
@@ -136,11 +147,12 @@ def _lower_fx(graph_module, torch):
             index_ranks = {index.target: 1 if index in direct_vectors else None for index in index_inputs}
             # Cache rearrangement only moves BF16 data. Arithmetic needs its
             # own precision contract before it can execute on BF16 arguments.
-            preserves_bfloat16 = bool(row_selections) and all(
+            preserves_bfloat16 = (bool(row_selections) or uses_strided_input) and all(
                 lowered.op in ("placeholder", "output")
                 or (lowered.op == "call_method" and lowered.target in ("view", "unsqueeze"))
                 or (lowered.op == "call_function" and lowered.target in (
-                    _select_cache_rows, torch.chunk, operator.getitem, torch.cat, aten.clone.default))
+                    _select_cache_rows, _read_strided_input, torch.chunk, operator.getitem,
+                    torch.cat, aten.clone.default))
                 for lowered in graph.nodes
             )
             return (inspect.Signature(parameters), _public_graph_module_class()({}, graph),
@@ -179,6 +191,27 @@ def _lower_fx(graph_module, torch):
                 raise RuntimeError("Jittor fullgraph requires fixed read-only chunk projections")
             remapped[node] = graph.call_function(torch.chunk, (remapped[tensor], count, dim))
             chunk_sequences.add(node)
+            continue
+        if (node.op == "call_function"
+                and (node.target is torch.as_strided or node.target is aten.as_strided.default)):
+            if (len(node.args) not in (3, 4) or set(node.kwargs) - {"storage_offset"}
+                    or (len(node.args) == 4 and node.kwargs)):
+                raise RuntimeError("Jittor fullgraph requires a literal strided input view")
+            value, size, stride = node.args[:3]
+            offset = node.args[3] if len(node.args) == 4 else node.kwargs.get("storage_offset", 0)
+            if offset is None:
+                offset = 0
+            if not isinstance(value, Node) or value not in remapped or value.op != "placeholder":
+                raise RuntimeError("Jittor fullgraph requires a direct dense input for a strided view")
+            if (not isinstance(size, (tuple, list)) or not isinstance(stride, (tuple, list))
+                    or not size or len(size) != len(stride)
+                    or any(type(item) is not int or not 0 <= item < 2**31
+                           for item in (*size, *stride, offset))):
+                raise RuntimeError("Jittor fullgraph requires a nonnegative integer layout")
+            remapped[node] = graph.call_function(
+                _read_strided_input, (remapped[value], tuple(size), tuple(stride), offset))
+            uses_strided_input = True
+            alias_outputs.add(node)
             continue
         if node.kwargs:
             raise RuntimeError("Jittor fullgraph cannot lower keyword arguments")
@@ -369,7 +402,7 @@ def compile_static_cpu(function):
                                        "and a vector when passed directly to index_select")
                 continue
             if value.dtype != torch.float32 and not (preserves_bfloat16 and value.dtype == torch.bfloat16):
-                raise RuntimeError("Jittor fullgraph requires float32 Tensor data outside BF16 cache rearrangement")
+                raise RuntimeError("Jittor fullgraph requires float32 Tensor data outside read-only BF16 rearrangement")
             if data_dtype is not None and data_dtype != value.dtype:
                 raise RuntimeError("Jittor fullgraph requires a single dtype for Tensor data")
             data_dtype = value.dtype
