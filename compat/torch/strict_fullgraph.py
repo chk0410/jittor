@@ -48,6 +48,12 @@ def _read_strided_input(value, size, stride, offset):
     return torch.as_strided(value, size, stride, offset)
 
 
+def _shape_floordiv(numerator, divisor):
+    if divisor <= 0:
+        raise RuntimeError("Jittor fullgraph requires a positive shape divisor")
+    return numerator // divisor
+
+
 def _lower(function):
     body = function.__func__ if type(function) is MethodType else function
     if type(body) is not FunctionType or body.__closure__:
@@ -109,6 +115,7 @@ def _lower_fx(graph_module, torch):
     graph = Graph()
     remapped = {}
     shape_dimensions = set()
+    shape_inputs = set()
     alias_outputs = set()
     parameters = []
     flattened_positions = {}
@@ -120,6 +127,9 @@ def _lower_fx(graph_module, torch):
         if node.op == "placeholder" and not node.args and not node.kwargs:
             parameters.append(inspect.Parameter(node.target, inspect.Parameter.POSITIONAL_OR_KEYWORD))
             remapped[node] = graph.placeholder(node.target)
+            if node.type is int:
+                shape_dimensions.add(node)
+                shape_inputs.add(node.target)
             continue
         if node.op == "output" and len(node.args) == 1:
             output = node.args[0]
@@ -147,16 +157,17 @@ def _lower_fx(graph_module, torch):
             index_ranks = {index.target: 1 if index in direct_vectors else None for index in index_inputs}
             # Layout rearrangement only moves BF16 data. Arithmetic needs its
             # own precision contract before it can execute on BF16 arguments.
-            preserves_bfloat16 = (bool(row_selections) or uses_layout_reads) and all(
-                lowered.op in ("placeholder", "output")
+            lowered_dimensions = {remapped[node] for node in shape_dimensions}
+            preserves_bfloat16 = (bool(row_selections or lowered_dimensions) or uses_layout_reads) and all(
+                lowered in lowered_dimensions or lowered.op in ("placeholder", "output")
                 or (lowered.op == "call_method" and lowered.target in ("view", "unsqueeze"))
                 or (lowered.op == "call_function" and lowered.target in (
                     _select_cache_rows, _read_strided_input, torch.chunk, torch.split,
-                    operator.getitem, torch.cat, aten.clone.default))
+                    operator.getitem, torch.cat, aten.clone.default, aten.reshape.default))
                 for lowered in graph.nodes
             )
             return (inspect.Signature(parameters), _public_graph_module_class()({}, graph),
-                    uses_linear or bool(index_inputs), index_ranks, preserves_bfloat16)
+                    uses_linear or bool(index_inputs), index_ranks, shape_inputs, preserves_bfloat16)
         if node.op == "call_function" and (node.target is torch.cat or node.target is aten.cat.default):
             if (len(node.args) not in (1, 2) or set(node.kwargs) - {"dim"}
                     or (len(node.args) == 2 and node.kwargs)):
@@ -220,7 +231,8 @@ def _lower_fx(graph_module, torch):
             offset = node.args[3] if len(node.args) == 4 else node.kwargs.get("storage_offset", 0)
             if offset is None:
                 offset = 0
-            if not isinstance(value, Node) or value not in remapped or value.op != "placeholder":
+            if (not isinstance(value, Node) or value not in remapped or value.op != "placeholder"
+                    or value in shape_dimensions):
                 raise RuntimeError("Jittor fullgraph requires a direct dense input for a strided view")
             if (not isinstance(size, (tuple, list)) or not isinstance(stride, (tuple, list))
                     or not size or len(size) != len(stride)
@@ -258,7 +270,8 @@ def _lower_fx(graph_module, torch):
             continue
         if node.op == "call_method" and node.target == "flatten":
             if (len(node.args) != 1 or not isinstance(node.args[0], Node)
-                    or node.args[0] not in remapped or node.args[0].op != "placeholder"):
+                    or node.args[0] not in remapped or node.args[0].op != "placeholder"
+                    or node.args[0] in shape_dimensions):
                 raise RuntimeError("Jittor fullgraph requires a direct positions input for flatten")
             positions = node.args[0]
             remapped[node] = graph.call_method("view", (remapped[positions], -1))
@@ -273,7 +286,7 @@ def _lower_fx(graph_module, torch):
             if (len(node.args) != 3 or type(node.args[1]) is not int or node.args[1] != 0
                     or any(not isinstance(arg, Node) or arg not in remapped
                            for arg in (node.args[0], node.args[2]))
-                    or node.args[0] in shape_dimensions
+                    or node.args[0] in shape_dimensions or node.args[2] in shape_dimensions
                     or (node.args[2].op != "placeholder" and node.args[2] not in flattened_positions)):
                 raise RuntimeError("Jittor fullgraph requires dimension zero and direct positions for index_select")
             cache, _, positions = node.args
@@ -298,7 +311,7 @@ def _lower_fx(graph_module, torch):
             remapped[node] = graph.call_function(aten.sym_size.int, (remapped[node.args[0]], node.args[1]))
             shape_dimensions.add(node)
             continue
-        if (node.op == "call_function" and node.target is operator.mul
+        if (node.op == "call_function" and node.target in (operator.mul, operator.add, operator.floordiv)
                 and any(isinstance(arg, Node) and arg in shape_dimensions for arg in node.args)):
             if (len(node.args) != 2
                     or any(not (isinstance(arg, Node) and arg in shape_dimensions)
@@ -306,7 +319,8 @@ def _lower_fx(graph_module, torch):
                            for arg in node.args)):
                 raise RuntimeError("Jittor fullgraph requires checked positive factors for a shape")
             operands = tuple(remapped[arg] if isinstance(arg, Node) else arg for arg in node.args)
-            remapped[node] = graph.call_function(operator.mul, operands)
+            target = _shape_floordiv if node.target is operator.floordiv else node.target
+            remapped[node] = graph.call_function(target, operands)
             shape_dimensions.add(node)
             continue
         is_reshape = node.op == "call_function" and node.target is aten.reshape.default
@@ -388,11 +402,12 @@ def compile_static_cpu(function):
         if function._has_hooks() or "forward" in vars(function):
             raise RuntimeError("Jittor fullgraph requires an FX module without hooks or forward overrides")
         (signature, graph_module, allows_heterogeneous_shapes, index_ranks,
-         preserves_bfloat16) = _lower_fx(function, torch)
+         shape_inputs, preserves_bfloat16) = _lower_fx(function, torch)
     else:
         signature, graph_module = _lower(function)
         allows_heterogeneous_shapes = False
         index_ranks = {}
+        shape_inputs = set()
         preserves_bfloat16 = False
     replay = GraphReplay(graph_module)
 
@@ -408,12 +423,18 @@ def compile_static_cpu(function):
         bound.apply_defaults()
         values = tuple(bound.arguments.values())
         data_dtype = None
+        tensor_shapes = []
         for name, value in bound.arguments.items():
+            if name in shape_inputs:
+                if type(value) is not int or not 0 < value < 2**31:
+                    raise RuntimeError("Jittor fullgraph requires positive integer shape inputs")
+                continue
             if (type(value) is not torch.Tensor or value.device.type != "cpu"
                     or value.requires_grad or value.ndim == 0 or not value.numel()
                     or not value.is_contiguous() or value.storage_offset() != 0):
                 raise RuntimeError("Jittor fullgraph requires nonempty contiguous CPU "
                                    "Tensor arguments without gradients or storage offsets")
+            tensor_shapes.append(tuple(value.shape))
             if name in index_ranks:
                 if (value.dtype not in (torch.int32, torch.int64)
                         or (index_ranks[name] == 1 and value.ndim != 1)):
@@ -425,7 +446,9 @@ def compile_static_cpu(function):
             if data_dtype is not None and data_dtype != value.dtype:
                 raise RuntimeError("Jittor fullgraph requires a single dtype for Tensor data")
             data_dtype = value.dtype
-        if not allows_heterogeneous_shapes and any(value.shape != values[0].shape for value in values[1:]):
+        if not tensor_shapes:
+            raise RuntimeError("Jittor fullgraph requires at least one Tensor input")
+        if not allows_heterogeneous_shapes and any(shape != tensor_shapes[0] for shape in tensor_shapes[1:]):
             raise RuntimeError("Jittor fullgraph requires equal Tensor argument shapes")
         if torch_autocast_active() or jt.flags.amp_reg:
             raise RuntimeError("Jittor fullgraph does not support autocast")

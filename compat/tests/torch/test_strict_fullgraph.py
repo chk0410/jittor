@@ -617,3 +617,50 @@ def test_fullgraph_gdn_declines_invalid_or_escaping_splits(invalid, message):
     with pytest.raises(RuntimeError, match=message):
         torch.compile(_gdn_split_pack_graph("functional", invalid=invalid),
                       backend="jittor", fullgraph=True)
+
+
+def _packed_shape_scalar_graph(*, divide_by_derived_zero=False):
+    graph = torch.fx.Graph()
+    partitions = graph.placeholder("partitions", type_expr=int)
+    x = graph.placeholder("x")
+    width = graph.call_function(torch.ops.aten.sym_size.int, (x, -1))
+    half = graph.call_function(operator.floordiv, (width, partitions))
+    if divide_by_derived_zero:
+        half = graph.call_function(operator.floordiv, (width, half))
+    pack_width = graph.call_function(operator.add, (half, half))
+    moved = graph.call_method("view", (x, (1, pack_width, -1)))
+    graph.output(graph.call_function(torch.ops.aten.clone.default, (moved,)))
+    return torch.fx.GraphModule({}, graph)
+
+
+def test_fullgraph_replays_guarded_shape_scalar_addition_and_floor_division():
+    compiled = torch.compile(_packed_shape_scalar_graph(), backend="jittor", fullgraph=True)
+    words = torch.arange(16, dtype=torch.int16).reshape(2, 8)
+    words[0, :3] = torch.tensor([-32768, 32705, 32640], dtype=torch.int16)
+    data = words.view(torch.bfloat16)
+    old_result = compiled(2, data)
+    out = compiled(4, data)
+    assert torch.equal(old_result.view(torch.int16), words.view(1, 8, 2))
+    assert torch.equal(out.view(torch.int16), words.view(1, 4, 4))
+    assert out.untyped_storage().data_ptr() != data.untyped_storage().data_ptr()
+    assert compiled._graph_replay.stats == {
+        "captured": 2, "replayed": 2, "rebuilt": 0, "graph": 0
+    }
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, 2.0, 2**31])
+def test_fullgraph_rejects_invalid_typed_shape_scalar_arguments(invalid):
+    compiled = torch.compile(_packed_shape_scalar_graph(), backend="jittor", fullgraph=True)
+    with pytest.raises(RuntimeError, match="positive integer shape inputs"):
+        compiled(invalid, torch.ones(2, 8))
+    assert compiled._graph_replay.stats["captured"] == 0
+
+
+def test_fullgraph_protects_floor_division_by_a_derived_zero_and_recovers():
+    compiled = torch.compile(_packed_shape_scalar_graph(divide_by_derived_zero=True),
+                             backend="jittor", fullgraph=True)
+    data = torch.arange(16, dtype=torch.float32).view(2, 8)
+    with pytest.raises(RuntimeError, match="positive shape divisor"):
+        compiled(16, data)
+    assert compiled._graph_replay.stats["replayed"] == 0
+    torch.testing.assert_close(compiled(2, data), data.view(1, 4, 4))
