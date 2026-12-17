@@ -1390,10 +1390,19 @@ def install(ctx):
             setattr(module, name, getattr(inductor_layout, name))
         setattr(_inductor, suffix, module)
         _modules[module.__name__] = module
+    from ..aot_artifact import CompiledFxGraphConstantsWithGm, FxGraphCache
     from ..cache_identity import CacheBase, torch_key
+    _output_code = _types2.ModuleType("torch._inductor.output_code")
+    _output_code.CompiledFxGraphConstantsWithGm = CompiledFxGraphConstantsWithGm
+    _inductor.output_code = _output_code
+    _modules[_output_code.__name__] = _output_code
     _codecache = PermissiveModule("torch._inductor.codecache")
     _codecache.CacheBase = CacheBase
+    _codecache.FxGraphCache = FxGraphCache
     _codecache.torch_key = torch_key
+    register_fidelity(
+        "torch._inductor.codecache.FxGraphCache._lookup_graph", FxGraphCache._lookup_graph,
+        Fidelity.APPROXIMATE, "Loads a verified executable for a known static CPU FX partition.")
     _inductor.codecache = _codecache
     _modules[_codecache.__name__] = _codecache
     for name, function in (("CacheBase.get_system", CacheBase.get_system), ("torch_key", torch_key)):
