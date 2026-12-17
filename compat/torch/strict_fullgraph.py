@@ -5,6 +5,7 @@ import functools
 import inspect
 import math
 import operator
+import weakref
 from threading import RLock
 from types import FunctionType, MethodType
 
@@ -12,6 +13,31 @@ from .fx import Graph, GraphModule, Node, _public_graph_module_class
 
 
 _REPLAY_LOCK = RLock()
+_CALLABLE_CACHE_LOCK = RLock()
+_CALLABLE_CACHES = weakref.WeakSet()
+
+
+class _CallableCache:
+    def __init__(self, code):
+        self.code = code
+        self.lock = RLock()
+        self.generation = 0
+        self.result = None
+        with _CALLABLE_CACHE_LOCK:
+            _CALLABLE_CACHES.add(self)
+
+
+def evict_static_callable_cache(code):
+    # Keep the evicted results alive until the registry lock is released.
+    # Backend artifacts can run Python cleanup when their final owner drops them.
+    retired = []
+    with _CALLABLE_CACHE_LOCK:
+        caches = tuple(_CALLABLE_CACHES)
+        for cache in caches:
+            if code is None or cache.code is code:
+                cache.generation += 1
+                retired.append(cache.result)
+                cache.result = None
 
 
 _BINARY_OPS = {
@@ -503,13 +529,12 @@ def compile_static_callable(function, backend):
     from jittor._runtime.amp_context import torch_autocast_active
 
     signature, graph_module = _lower(function, tuple_result=True)
-    lock = RLock()
-    compiled_graph = None
-    input_shape = None
+    body = function.__func__ if type(function) is MethodType else function
+    cache = _CallableCache(body.__code__)
 
     @functools.wraps(function)
     def compiled(*args, **kwargs):
-        nonlocal compiled_graph, graph_module, input_shape
+        nonlocal graph_module
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
         values = tuple(bound.arguments.values())
@@ -529,19 +554,25 @@ def compile_static_callable(function, backend):
         if torch_autocast_active() or jt.flags.amp_reg:
             raise RuntimeError("Jittor callable fullgraph does not support autocast")
 
-        with lock:
-            if compiled_graph is None:
+        with cache.lock:
+            with _CALLABLE_CACHE_LOCK:
+                cached, generation = cache.result, cache.generation
+            if cached is None:
                 if graph_module is None:
                     _, graph_module = _lower(function, tuple_result=True)
                 # A backend may edit its graph before compilation fails. A
                 # retry needs a fresh graph from the original function.
                 attempt, graph_module = graph_module, None
-                result = backend(attempt, list(values))
-                if not callable(result):
+                compiled_graph = backend(attempt, list(values))
+                if not callable(compiled_graph):
                     raise TypeError("A callable torch.compile backend must return a callable")
-                compiled_graph, input_shape = result, shape
-            elif shape != input_shape:
-                raise RuntimeError("Jittor callable fullgraph input shape changed")
+                with _CALLABLE_CACHE_LOCK:
+                    if cache.generation == generation:
+                        cache.result = (compiled_graph, shape)
+            else:
+                compiled_graph, input_shape = cached
+                if shape != input_shape:
+                    raise RuntimeError("Jittor callable fullgraph input shape changed")
 
         outputs = compiled_graph(*values)
         if not isinstance(outputs, tuple) or len(outputs) != 1 or not isinstance(outputs[0], torch.Tensor):

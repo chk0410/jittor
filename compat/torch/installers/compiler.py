@@ -2,6 +2,7 @@
 
 import collections as _collections
 import contextlib as _contextlib
+import logging as _logging
 import sys as _sys
 import threading as _threading
 import time as _time
@@ -835,6 +836,23 @@ def _api_dynamo_reset(*a, **k):
 
 def _api_eval_frame_is_dynamo_supported():
     return False
+
+
+def _api_eval_frame_remove_from_cache(value):
+    """Evict checked callable artifacts for the requested Python code object."""
+    from types import CodeType
+
+    from ..strict_fullgraph import evict_static_callable_cache
+
+    code = value if isinstance(value, CodeType) else getattr(value, "__code__", None)
+    if code is None:
+        code = getattr(getattr(value, "forward", None), "__code__", None)
+    if code is None:
+        _logging.getLogger("torch._dynamo.eval_frame").warning(
+            "could not determine __code__ for %s", value)
+    elif not isinstance(code, CodeType):
+        raise TypeError("The __code__ attribute must be a Python code object")
+    evict_static_callable_cache(code)
 
 
 def _api_dynamo_is_compile_supported(*args, **kwargs):
@@ -1717,6 +1735,7 @@ def install(ctx):
     _eval_frame = _types2.ModuleType("torch._dynamo.eval_frame")
     _eval_frame.OptimizedModule = ctx.state.get("nn_class_adapter", _identity)(OptimizedModule)
     _eval_frame.is_dynamo_supported = _api_eval_frame_is_dynamo_supported
+    _eval_frame.remove_from_cache = _api_eval_frame_remove_from_cache
     _dynamo.OptimizedModule = _eval_frame.OptimizedModule
     _dynamo.eval_frame = _eval_frame
     _modules["torch._dynamo.eval_frame"] = _eval_frame

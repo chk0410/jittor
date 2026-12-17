@@ -919,3 +919,90 @@ def test_sym_sum_accepts_native_concrete_forms_and_torch_function_overrides():
             return 91
 
     assert torch.sym_sum([Override(), 2]) == 91
+
+
+
+def test_callable_fullgraph_evicts_by_original_code_identity():
+    from types import FunctionType
+    from weakref import ref
+
+    class Arithmetic:
+        def forward(self, value):
+            return -value
+
+    def make_compiled(function):
+        artifacts = []
+
+        def backend(graph, examples):
+            artifact = torch.compile(graph, fullgraph=True, backend="jittor")
+            artifacts.append(ref(artifact))
+            return artifact
+
+        return torch.compile(function, fullgraph=True, backend=backend), artifacts
+
+    equivalent_code = Arithmetic.forward.__code__.replace()
+    assert equivalent_code == Arithmetic.forward.__code__
+    assert equivalent_code is not Arithmetic.forward.__code__
+    equal_code_function = FunctionType(equivalent_code, globals())
+    owner = Arithmetic()
+    first, first_artifacts = make_compiled(owner.forward)
+    second, second_artifacts = make_compiled(Arithmetic().forward)
+    separate, separate_artifacts = make_compiled(equal_code_function.__get__(owner))
+
+    value = torch.tensor([1.0, -2.0])
+    for compiled in (first, second, separate):
+        torch.testing.assert_close(compiled(value), -value)
+    torch._dynamo.eval_frame.remove_from_cache(Arithmetic.forward.__code__)
+    assert first_artifacts[0]() is None and second_artifacts[0]() is None
+    assert separate_artifacts[0]() is not None
+    for compiled in (first, second, separate):
+        torch.testing.assert_close(compiled(value), -value)
+    assert (len(first_artifacts), len(second_artifacts), len(separate_artifacts)) == (2, 2, 1)
+
+    torch._dynamo.eval_frame.remove_from_cache(owner)
+    assert first_artifacts[-1]() is None and second_artifacts[-1]() is None
+    torch._dynamo.eval_frame.remove_from_cache(equal_code_function)
+    assert separate_artifacts[0]() is None
+
+    torch.testing.assert_close(first(value), -value)
+    torch.testing.assert_close(separate(value), -value)
+    torch._dynamo.eval_frame.remove_from_cache(object())
+    assert first_artifacts[-1]() is None and separate_artifacts[-1]() is None
+
+
+def test_callable_fullgraph_does_not_cache_artifact_evicted_during_compile():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    def negate(value):
+        return -value
+
+    started = Event()
+    resume = Event()
+    backend_calls = []
+
+    def backend(graph, examples):
+        backend_calls.append(graph)
+        if len(backend_calls) == 1:
+            started.set()
+            assert resume.wait(timeout=10)
+        return torch.compile(graph, fullgraph=True, backend="jittor")
+
+    wrapped = torch.compile(negate, fullgraph=True, backend=backend)
+
+    def execute():
+        return wrapped(torch.tensor([1.0, -2.0])).tolist()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        running = executor.submit(execute)
+        try:
+            assert started.wait(timeout=10)
+            torch._dynamo.eval_frame.remove_from_cache(negate.__code__)
+        finally:
+            resume.set()
+        assert running.result(timeout=10) == [-1.0, 2.0]
+        assert executor.submit(execute).result(timeout=10) == [-1.0, 2.0]
+        assert executor.submit(execute).result(timeout=10) == [-1.0, 2.0]
+
+    assert len(backend_calls) == 2
+    assert backend_calls[0] is not backend_calls[1]
