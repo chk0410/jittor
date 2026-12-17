@@ -54,6 +54,14 @@ def _shape_floordiv(numerator, divisor):
     return numerator // divisor
 
 
+def _split_by_shape(value, sizes, dim):
+    import torch
+
+    if any(not 0 < size < 2**31 for size in sizes):
+        raise RuntimeError("Jittor fullgraph requires positive shape-derived split sizes")
+    return torch.split(value, sizes, dim)
+
+
 def _lower(function):
     body = function.__func__ if type(function) is MethodType else function
     if type(body) is not FunctionType or body.__closure__:
@@ -162,8 +170,8 @@ def _lower_fx(graph_module, torch):
                 lowered in lowered_dimensions or lowered.op in ("placeholder", "output")
                 or (lowered.op == "call_method" and lowered.target in ("view", "unsqueeze"))
                 or (lowered.op == "call_function" and lowered.target in (
-                    _select_cache_rows, _read_strided_input, torch.chunk, torch.split,
-                    operator.getitem, torch.cat, aten.clone.default, aten.reshape.default))
+                    _select_cache_rows, _read_strided_input, _split_by_shape, torch.chunk,
+                    torch.split, operator.getitem, torch.cat, aten.clone.default, aten.reshape.default))
                 for lowered in graph.nodes
             )
             return (inspect.Signature(parameters), _public_graph_module_class()({}, graph),
@@ -198,11 +206,12 @@ def _lower_fx(graph_module, torch):
             dim = operands[2] if len(operands) == 3 else node.kwargs.get("dim", 0)
             if is_split:
                 if (not isinstance(sections, (tuple, list)) or len(sections) < 2
-                        or any(type(size) is not int or not 0 < size < 2**31 for size in sections)):
-                    raise RuntimeError("Jittor fullgraph requires fixed split sizes")
-                sections = tuple(sections)
+                        or any(not (isinstance(size, Node) and size in shape_dimensions)
+                               and not (type(size) is int and 0 < size < 2**31) for size in sections)):
+                    raise RuntimeError("Jittor fullgraph requires fixed split sizes or guarded shape dimensions")
+                sections = tuple(remapped[size] if isinstance(size, Node) else size for size in sections)
                 count = len(sections)
-                target = torch.split
+                target = _split_by_shape if any(isinstance(size, Node) for size in sections) else torch.split
                 dimension_error = "fixed split sizes in the last dimension"
                 uses_layout_reads = True
             else:
@@ -323,15 +332,15 @@ def _lower_fx(graph_module, torch):
             remapped[node] = graph.call_function(target, operands)
             shape_dimensions.add(node)
             continue
-        is_reshape = node.op == "call_function" and node.target is aten.reshape.default
-        is_view = node.op == "call_method" and node.target == "view"
-        if is_reshape or is_view:
+        is_aten_reshape = node.op == "call_function" and node.target is aten.reshape.default
+        is_method_reshape = node.op == "call_method" and node.target in ("view", "reshape")
+        if is_aten_reshape or is_method_reshape:
             if not node.args:
                 raise RuntimeError("Jittor fullgraph requires a static reshape")
             value, *shape = node.args
             if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
                 shape = shape[0]
-            elif is_reshape:
+            elif is_aten_reshape:
                 raise RuntimeError("Jittor fullgraph requires a static reshape")
             if (not isinstance(value, Node) or value not in remapped or value in shape_dimensions
                     or any(not (type(dim) is int and dim >= -1 and dim != 0)
@@ -340,7 +349,7 @@ def _lower_fx(graph_module, torch):
                     or sum(type(dim) is int and dim == -1 for dim in shape) > 1):
                 raise RuntimeError("Jittor fullgraph requires a static reshape")
             dimensions = tuple(remapped[dim] if isinstance(dim, Node) else dim for dim in shape)
-            if is_view:
+            if is_method_reshape and node.target == "view":
                 remapped[node] = graph.call_method("view", (remapped[value], dimensions))
             else:
                 remapped[node] = graph.call_function(aten.reshape.default, (remapped[value], dimensions))

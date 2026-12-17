@@ -664,3 +664,62 @@ def test_fullgraph_protects_floor_division_by_a_derived_zero_and_recovers():
         compiled(16, data)
     assert compiled._graph_replay.stats["replayed"] == 0
     torch.testing.assert_close(compiled(2, data), data.view(1, 4, 4))
+
+
+def _gdn_symbolic_split_graph(form):
+    graph = torch.fx.Graph()
+    qkvz = graph.placeholder("qkvz")
+    key_dim = graph.placeholder("key_dim", type_expr=int)
+    value_dim = graph.placeholder("value_dim", type_expr=int)
+    tp_size = graph.placeholder("tp_size", type_expr=int)
+    head_v_dim = graph.placeholder("head_v_dim", type_expr=int)
+    tokens = graph.call_function(torch.ops.aten.sym_size.int, (qkvz, 0))
+    key_pair = graph.call_function(operator.mul, (key_dim, 2))
+    qkv_width = graph.call_function(operator.add, (key_pair, value_dim))
+    qkv_width = graph.call_function(operator.floordiv, (qkv_width, tp_size))
+    z_width = graph.call_function(operator.floordiv, (value_dim, tp_size))
+    sections = [qkv_width, z_width]
+    if form == "method":
+        split = graph.call_method("split", (qkvz, sections), {"dim": -1})
+    else:
+        operation = torch.split if form == "functional" else torch.ops.aten.split_with_sizes.default
+        split = graph.call_function(operation, (qkvz, sections, -1))
+    qkv = graph.call_function(operator.getitem, (split, 0))
+    z = graph.call_function(operator.getitem, (split, 1))
+    shaped = graph.call_method("reshape", (z, tokens, -1, head_v_dim))
+    qkv_copy = graph.call_function(torch.ops.aten.clone.default, (qkv,))
+    z_copy = graph.call_function(torch.ops.aten.clone.default, (shaped,))
+    graph.output((qkv_copy, z_copy))
+    return torch.fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("form", ["method", "functional", "aten"])
+def test_fullgraph_gdn_replays_shape_derived_split_sections(form):
+    compiled = torch.compile(_gdn_symbolic_split_graph(form), backend="jittor", fullgraph=True)
+    for tokens, key_dim, value_dim, tp_size, head_v_dim in (
+        (2, 8, 16, 1, 4), (5, 8, 16, 2, 4), (5, 4, 16, 2, 4),
+    ):
+        qkv_width = (key_dim * 2 + value_dim) // tp_size
+        z_width = value_dim // tp_size
+        words = torch.arange(tokens * (qkv_width + z_width), dtype=torch.int16).reshape(tokens, -1)
+        words[0, :3] = torch.tensor([-32768, 32705, 32640], dtype=torch.int16)
+        value = words.view(torch.bfloat16)
+        qkv, z = compiled(value, key_dim, value_dim, tp_size, head_v_dim)
+        assert torch.equal(qkv.view(torch.int16), words[:, :qkv_width])
+        assert torch.equal(z.view(torch.int16), words[:, qkv_width:].reshape(tokens, -1, head_v_dim))
+        assert qkv.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+        assert z.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+    assert compiled._graph_replay.stats == {
+        "captured": 3, "replayed": 3, "rebuilt": 0, "graph": 0
+    }
+
+
+def test_fullgraph_gdn_rejects_zero_shape_derived_split_and_recovers():
+    compiled = torch.compile(_gdn_symbolic_split_graph("method"), backend="jittor", fullgraph=True)
+    data = torch.ones(2, 48)
+    with pytest.raises(RuntimeError, match="positive shape-derived split sizes"):
+        compiled(data, 8, 16, 32, 4)
+    assert compiled._graph_replay.stats["replayed"] == 0
+    qkv, z = compiled(data, 8, 16, 1, 4)
+    assert qkv.shape == (2, 32)
+    assert z.shape == (2, 4, 4)
