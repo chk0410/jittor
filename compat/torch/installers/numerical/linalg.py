@@ -346,7 +346,13 @@ def cross(input, other, *, dim=-1, out=None):
 
 def neg(input, *, out=None):
     """torch.neg: alias for torch.negative with optional ``out=``."""
+    from ...meta_conversion import is_metadata_only
     from . import jt
+
+    if is_metadata_only(input):
+        if out is not None:
+            raise NotImplementedError("Meta negation does not support out")
+        return input.neg()
     result = _run_in_frontend(jt.negative, input)
     if out is not None:
         out.copy_(result)

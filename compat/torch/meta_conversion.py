@@ -31,7 +31,7 @@ _METADATA_API = frozenset({
     "dim", "double", "dtype", "element_size", "float", "grad", "grad_fn", "half",
     "is_buffer", "is_complex", "is_contiguous", "is_cpu", "is_cuda",
     "is_floating_point", "is_leaf", "is_meta", "is_mps", "is_pinned", "is_signed",
-    "is_xpu", "item", "layout", "ndim", "numel", "numpy", "persistent",
+    "is_xpu", "item", "layout", "ndim", "neg", "negative", "numel", "numpy", "persistent",
     "requires_grad", "requires_grad_", "shape", "size", "storage_offset",
     "stride", "to", "tolist", "untyped_storage",
 })
@@ -49,11 +49,44 @@ class _MetadataOnly:
 
     @classmethod
     def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        owner = get_install_context(jt).target_namespace
+        if func is owner.ops.aten.neg.default and len(args) == 1 and not kwargs:
+            return args[0].neg()
         raise NotImplementedError("No meta implementation for %s" % func)
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
+        owner = get_install_context(jt).target_namespace
+        if func in (owner.neg, owner.negative) and len(args) == 1 and not kwargs:
+            return args[0].neg()
         raise NotImplementedError("No meta implementation for %s" % func)
+
+    def neg(self):
+        owner = get_install_context(jt).target_namespace
+        if self.dtype is not owner.float32 or self.requires_grad:
+            raise NotImplementedError("Meta negation requires a float32 tensor without gradients")
+        shape = tuple(self.shape)
+        stride = self.stride()
+        contiguous = _compute_contiguous_strides(shape)
+        if not self.numel():
+            return _new_metadata(self, self.dtype, False, contiguous, 0)
+        # Singleton axes in higher ranks can be contiguous in more than one
+        # memory format. TensorIterator resolves those cases with tie rules.
+        has_singleton = 1 in shape
+        row_major = all(size == 1 or actual == expected
+                        for size, actual, expected in zip(shape, stride, contiguous))
+        if row_major and (len(shape) < 4 or not has_singleton):
+            return _new_metadata(self, self.dtype, False, contiguous, 0)
+        if has_singleton:
+            raise NotImplementedError("Meta negation requires unambiguous physical axis order")
+        extent = 1
+        for axis in sorted(range(len(shape)), key=stride.__getitem__):
+            if stride[axis] != extent:
+                raise NotImplementedError("Meta negation requires a dense physical layout")
+            extent *= shape[axis]
+        return _new_metadata(self, self.dtype, False, stride, 0)
+
+    negative = __neg__ = neg
 
     def _jt_op_dispatch(self, op, *args, **kwargs):
         raise NotImplementedError("No meta implementation for %s" % op)

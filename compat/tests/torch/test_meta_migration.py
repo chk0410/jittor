@@ -1,5 +1,6 @@
 """Meta migration discards storage but preserves module and tensor metadata."""
 
+import operator
 import weakref
 
 import pytest
@@ -76,3 +77,63 @@ def test_meta_storage_cannot_be_rebound_to_real_data():
         with pytest.raises(NotImplementedError, match="No meta implementation"):
             getattr(meta, method)
     assert meta.data_ptr() == 0 and meta.shape == real.shape
+
+
+@pytest.mark.parametrize(
+    "make_input, expected_stride",
+    [
+        (lambda: torch.ones(2, 3), (3, 1)),
+        (lambda: torch.ones(3, 2).T, (1, 2)),
+        (lambda: torch.ones(3, 1).T, (3, 1)),
+        (lambda: torch.ones(0, 3), (3, 1)),
+        (lambda: torch.tensor(-2.0), ()),
+    ],
+)
+def test_meta_neg_preserves_storage_free_output_layout(make_input, expected_stride):
+    meta = make_input().to("meta")
+    for negate in (operator.neg, torch.neg, torch.negative, torch.ops.aten.neg.default,
+                   lambda value: value.neg(), lambda value: value.negative()):
+        result = negate(meta)
+        assert result is not meta
+        assert result.is_meta and result.dtype == torch.float32 and result.shape == meta.shape
+        assert result.stride() == expected_stride and result.storage_offset() == 0
+        assert result.data_ptr() == result.untyped_storage().data_ptr() == 0
+        with pytest.raises(RuntimeError, match="meta"):
+            result.item()
+
+
+def test_callable_fullgraph_runs_storage_free_fx_negation():
+    def negate(value):
+        return -value
+
+    def backend(graph, examples):
+        meta_args = [value.to("meta") for value in examples]
+        output, = torch.fx.Interpreter(graph).run(*meta_args)
+        metadata.append((output.device.type, tuple(output.shape), output.stride(), output.data_ptr()))
+        return torch.compile(graph, fullgraph=True, backend="jittor")
+
+    metadata = []
+    compiled = torch.compile(negate, fullgraph=True, dynamic=False, backend=backend)
+    example = torch.tensor([[1.0, -2.0], [3.0, -4.0]])
+    torch.testing.assert_close(compiled(example), torch.neg(example))
+    torch.testing.assert_close(compiled(-example), example)
+    assert metadata == [("meta", (2, 2), (2, 1), 0)]
+
+
+def test_meta_neg_rejects_unsupported_metadata_before_touching_storage():
+    meta = torch.ones(2, 3).to("meta")
+    out = torch.zeros(2, 3)
+    with pytest.raises(NotImplementedError, match="does not support out"):
+        torch.neg(meta, out=out)
+    torch.testing.assert_close(out, torch.zeros(2, 3))
+    with pytest.raises(NotImplementedError, match="without gradients"):
+        torch.neg(meta.requires_grad_(True))
+    with pytest.raises(NotImplementedError, match="float32"):
+        torch.neg(torch.ones(2, dtype=torch.float64).to("meta"))
+    ambiguous = (
+        torch.arange(6.).as_strided((2, 1, 3), (1, 99, 2)),
+        torch.arange(6.).as_strided((2, 1, 1, 3), (3, 0, 1, 1)),
+    )
+    for value in ambiguous:
+        with pytest.raises(NotImplementedError, match="physical axis order"):
+            torch.neg(value.to("meta"))
