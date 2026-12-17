@@ -25,6 +25,7 @@ from ..quantization import (
     qscheme,
 )
 from ..compiler_guards import GuardFilterEntry, skip_all_guards_unsafe
+from ..convert_frame import register_bytecode_hook
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
@@ -1737,6 +1738,13 @@ def install(ctx):
     # A package, so the submodules below and the permissive ones further down
     # can be imported rather than only read as attributes.
     _dynamo.__path__ = []
+    _convert_frame = PermissiveModule("torch._dynamo.convert_frame")
+    _convert_frame.register_bytecode_hook = register_bytecode_hook
+    _dynamo.convert_frame = _convert_frame
+    _modules["torch._dynamo.convert_frame"] = _convert_frame
+    register_fidelity(
+        "torch._dynamo.convert_frame.register_bytecode_hook", register_bytecode_hook, Fidelity.APPROXIMATE,
+        "Observe genuine replacement bytecode for a checked CPython callable after its artifact executes.")
     _dynamo_types = PermissiveModule("torch._dynamo.types")
     _dynamo_types.GuardFilterEntry = GuardFilterEntry
     _dynamo.types = _dynamo_types

@@ -529,14 +529,19 @@ def compile_static_callable(function, backend, *, guard_filter=None):
     from jittor._runtime.amp_context import torch_autocast_active
     from .compiler_guards import select_guard_checks
     from .compiler_metadata import populate_example_values
+    from .convert_frame import publish_checked_bytecode
 
     signature, graph_module = _lower(function, tuple_result=True)
-    body = function.__func__ if type(function) is MethodType else function
-    cache = _CallableCache(body.__code__)
+    is_bound = type(function) is MethodType
+    body = function.__func__ if is_bound else function
+    original_code = body.__code__
+    cache = _CallableCache(original_code)
+    published_code = None
+    compiled_ref = None
 
     @functools.wraps(function)
     def compiled(*args, **kwargs):
-        nonlocal graph_module
+        nonlocal graph_module, published_code
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
         values = tuple(bound.arguments.values())
@@ -569,7 +574,13 @@ def compile_static_callable(function, backend, *, guard_filter=None):
                     raise RuntimeError("Jittor callable fullgraph input shape changed")
             if needs_compile:
                 if graph_module is None:
-                    _, graph_module = _lower(function, tuple_result=True)
+                    source = function
+                    if body.__code__ is published_code:
+                        source = FunctionType(original_code, body.__globals__, body.__name__, body.__defaults__)
+                        source.__kwdefaults__ = body.__kwdefaults__
+                        if is_bound:
+                            source = MethodType(source, function.__self__)
+                    _, graph_module = _lower(source, tuple_result=True)
                 # A backend may edit its graph before compilation fails. A
                 # retry needs a fresh graph from the original function.
                 attempt, graph_module = graph_module, None
@@ -586,8 +597,21 @@ def compile_static_callable(function, backend, *, guard_filter=None):
         outputs = compiled_graph(*values)
         if not isinstance(outputs, tuple) or len(outputs) != 1 or not isinstance(outputs[0], torch.Tensor):
             raise TypeError("The compiled graph must return one tensor in a tuple")
+        if needs_compile:
+            with cache.lock:
+                with _CALLABLE_CACHE_LOCK:
+                    live_artifact = cache.result is not None and cache.result[0] is compiled_graph
+                if published_code is None and live_artifact:
+                    try:
+                        published_code = publish_checked_bytecode(function, compiled_ref(), original_code, args, kwargs)
+                    except BaseException:
+                        with _CALLABLE_CACHE_LOCK:
+                            if cache.result is not None and cache.result[0] is compiled_graph:
+                                cache.result = None
+                        raise
         return outputs[0]
 
+    compiled_ref = weakref.ref(compiled)
     return compiled
 
 
