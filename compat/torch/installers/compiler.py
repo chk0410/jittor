@@ -1331,6 +1331,17 @@ def install(ctx):
     _modules["torch._inductor"] = _inductor
     _modules["torch._inductor.custom_graph_pass"] = _custom_graph_pass
     _modules["torch._inductor.config"] = _inductor_config
+    from .. import inductor_layout
+    for suffix, names in (
+        ("ir", ("IRNode", "TensorInput", "ExternKernel", "get_stride_order")),
+        ("lowering", ("constrain_to_fx_strides",)),
+        ("virtualized", ("V",)),
+    ):
+        module = _types2.ModuleType("torch._inductor." + suffix)
+        for name in names:
+            setattr(module, name, getattr(inductor_layout, name))
+        setattr(_inductor, suffix, module)
+        _modules[module.__name__] = module
     g._inductor = _inductor
     # The rest of inductor -- codecache, compile_fx, pattern_matcher and a
     # dozen more -- gets imported at module scope by serving stacks whose use
