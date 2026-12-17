@@ -522,11 +522,12 @@ def _lower_fx(graph_module, torch, view_outputs):
     raise RuntimeError("Jittor fullgraph requires a single computed Tensor result")
 
 
-def compile_static_callable(function, backend):
+def compile_static_callable(function, backend, *, guard_filter=None):
     """Compile audited tensor arithmetic as one graph through a user backend."""
     import jittor as jt
     import torch
     from jittor._runtime.amp_context import torch_autocast_active
+    from .compiler_guards import select_guard_checks
     from .compiler_metadata import populate_example_values
 
     signature, graph_module = _lower(function, tuple_result=True)
@@ -558,23 +559,29 @@ def compile_static_callable(function, backend):
         with cache.lock:
             with _CALLABLE_CACHE_LOCK:
                 cached, generation = cache.result, cache.generation
-            if cached is None:
+            needs_compile = cached is None
+            if cached is not None:
+                compiled_graph, input_shape, active_guards = cached
+                needs_compile = any(not guard.matches(values) for guard in active_guards)
+                if not needs_compile and shape != input_shape:
+                    if guard_filter is not None:
+                        raise AssertionError(f"Static callable artifact expected input shape {input_shape}, got {shape}")
+                    raise RuntimeError("Jittor callable fullgraph input shape changed")
+            if needs_compile:
                 if graph_module is None:
                     _, graph_module = _lower(function, tuple_result=True)
                 # A backend may edit its graph before compilation fails. A
                 # retry needs a fresh graph from the original function.
                 attempt, graph_module = graph_module, None
+                active_guards = (() if guard_filter is None
+                                 else select_guard_checks(guard_filter, signature, values))
                 populate_example_values(attempt, values)
                 compiled_graph = backend(attempt, list(values))
                 if not callable(compiled_graph):
                     raise TypeError("A callable torch.compile backend must return a callable")
                 with _CALLABLE_CACHE_LOCK:
                     if cache.generation == generation:
-                        cache.result = (compiled_graph, shape)
-            else:
-                compiled_graph, input_shape = cached
-                if shape != input_shape:
-                    raise RuntimeError("Jittor callable fullgraph input shape changed")
+                        cache.result = (compiled_graph, shape, active_guards)
 
         outputs = compiled_graph(*values)
         if not isinstance(outputs, tuple) or len(outputs) != 1 or not isinstance(outputs[0], torch.Tensor):

@@ -11,7 +11,7 @@ import weakref as _weakref
 import jittor as jt
 
 from ...diagnostics import swallowed
-from ...permissive import install_permissive_package
+from ...permissive import PermissiveModule, install_permissive_package
 from ...transaction import active_transaction
 from ..fidelity import Fidelity, register_api_bindings, register_fidelity
 from ..library import _CustomOpDef
@@ -24,6 +24,7 @@ from ..quantization import (
     install_quantized_decomposed,
     qscheme,
 )
+from ..compiler_guards import GuardFilterEntry, skip_all_guards_unsafe
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
@@ -110,20 +111,27 @@ def compile(model=None, *args, **kwargs):
     An explicit ``backend="jittor", fullgraph=True`` compiles a static subset
     of CPU float32 arithmetic and refuses unsupported graphs or inputs. A
     callable backend can compile a static, checked arithmetic graph over
-    contiguous CPU float32 inference tensors.
+    contiguous CPU float32 inference tensors. Its guard_filter_fn option
+    selects actual frontend checks while each artifact retains its shape ABI.
     """
     backend = kwargs.get("backend")
     if callable(backend) and kwargs.get("fullgraph") is True:
         if (args or kwargs.get("dynamic") not in (None, False)
                 or kwargs.get("mode") not in (None, "default")
-                or kwargs.get("options") not in (None, {})
                 or set(kwargs) - {"backend", "fullgraph", "dynamic", "mode", "options"}):
-            raise RuntimeError("Jittor callable backend requires static fullgraph compilation without options")
+            raise RuntimeError("Jittor callable backend requires static fullgraph compilation")
+        options = kwargs.get("options")
+        guard_filter = None
+        if options not in (None, {}):
+            if (type(options) is not dict or set(options) != {"guard_filter_fn"}
+                    or not callable(options["guard_filter_fn"])):
+                raise RuntimeError("Jittor callable fullgraph supports only the guard_filter_fn option")
+            guard_filter = options["guard_filter_fn"]
 
         from ..strict_fullgraph import compile_static_callable
 
         def compile_function(value):
-            return compile_static_callable(value, backend)
+            return compile_static_callable(value, backend, guard_filter=guard_filter)
 
         return compile_function if model is None else compile_function(model)
     if type(backend) is str and backend == "jittor":
@@ -1315,6 +1323,10 @@ def install(ctx):
     _compiler.wrap_numpy = _cid
     _compiler.reset = _api_compiler_reset
     _compiler.cudagraph_mark_step_begin = _api_compiler_cudagraph_mark_step_begin
+    _compiler.skip_all_guards_unsafe = skip_all_guards_unsafe
+    register_fidelity(
+        "torch.compiler.skip_all_guards_unsafe", skip_all_guards_unsafe, Fidelity.EXACT,
+        "Returns false for every frontend guard entry without changing the compiled artifact.")
     _modules["torch.compiler"] = _compiler
     if not hasattr(g, "compiler"):
         g.compiler = _compiler
@@ -1725,6 +1737,13 @@ def install(ctx):
     # A package, so the submodules below and the permissive ones further down
     # can be imported rather than only read as attributes.
     _dynamo.__path__ = []
+    _dynamo_types = PermissiveModule("torch._dynamo.types")
+    _dynamo_types.GuardFilterEntry = GuardFilterEntry
+    _dynamo.types = _dynamo_types
+    _modules["torch._dynamo.types"] = _dynamo_types
+    register_fidelity(
+        "torch._dynamo.types.GuardFilterEntry", GuardFilterEntry, Fidelity.APPROXIMATE,
+        "Guard records for real checked Jittor static callable input and ambient predicates.")
     _dynamo.disable = _api_dynamo_disable
     _dynamo.allow_in_graph = _api_dynamo_allow_in_graph
     _dynamo.nonstrict_trace = _api_dynamo_nonstrict_trace

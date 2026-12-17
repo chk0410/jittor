@@ -75,9 +75,9 @@ def test_fullgraph_callable_rejects_unsupported_code_and_options_before_backend(
     def arithmetic(value):
         return -value
 
-    with pytest.raises(RuntimeError, match="without options"):
+    with pytest.raises(RuntimeError, match="only the guard_filter_fn option"):
         torch.compile(arithmetic, backend=backend, fullgraph=True,
-                      options={"guard_filter_fn": lambda guards: [False] * len(guards)})
+                      options={"unrecognized": True})
     with pytest.raises(RuntimeError, match="static fullgraph"):
         torch.compile(arithmetic, backend=backend, fullgraph=True, dynamic=True)
     compiled = torch.compile(arithmetic, backend=backend, fullgraph=True)
@@ -1130,3 +1130,105 @@ def test_static_fake_tensor_separates_logical_cuda_from_meta_storage():
     assert fake.is_cuda and not fake.is_cpu and not fake.is_meta
     assert fake.untyped_storage().device.type == result.untyped_storage().device.type == "meta"
     assert mode.is_our_fake(result) and result.stride() == (3, 1)
+
+
+def test_callable_fullgraph_applies_actual_filter_and_keeps_static_artifact_abi():
+    from torch._dynamo.types import GuardFilterEntry
+
+    seen_filters = []
+    artifacts = []
+    initial = torch.tensor([1.0, -2.0])
+
+    def negate(value):
+        return -value
+
+    def filter_guards(entries):
+        seen_filters.append([entry.guard_type for entry in entries])
+        assert all(isinstance(entry, GuardFilterEntry) for entry in entries)
+        tensor = next(entry for entry in entries if entry.guard_type == "TENSOR_MATCH")
+        assert tensor.has_value and tensor.value is initial
+        assert tensor.orig_guard.matches([initial])
+        assert not tensor.orig_guard.matches([torch.ones(3)])
+        device = next(entry for entry in entries if entry.guard_type == "DEFAULT_DEVICE")
+        assert device.orig_guard.matches([initial])
+        with torch.device("meta"):
+            assert not device.orig_guard.matches([initial])
+        assert not any(entry.guard_type == "SHAPE_ENV" for entry in entries)
+        return torch.compiler.skip_all_guards_unsafe(entries)
+
+    def backend(graph, samples):
+        artifact = torch.compile(graph, fullgraph=True, backend="jittor")
+        artifacts.append(artifact)
+        return artifact
+
+    compiled = torch.compile(negate, fullgraph=True, dynamic=False, backend=backend,
+                             options={"guard_filter_fn": filter_guards})
+    torch.testing.assert_close(compiled(initial), -initial)
+    torch.testing.assert_close(compiled(torch.tensor([3.0, -4.0])), torch.tensor([-3.0, 4.0]))
+    with pytest.raises(AssertionError, match="artifact expected input shape"):
+        compiled(torch.ones(3))
+    assert seen_filters == [["TENSOR_MATCH", "GRAD_MODE", "DEFAULT_DEVICE"]]
+    assert len(artifacts) == 1 and artifacts[0]._graph_replay.stats["replayed"] == 2
+
+
+def test_callable_fullgraph_recompiles_only_when_a_retained_guard_changes():
+    def negate(value):
+        return -value
+
+    backend_shapes = []
+
+    def backend(graph, samples):
+        backend_shapes.append(tuple(samples[0].shape))
+        return torch.compile(graph, fullgraph=True, backend="jittor")
+
+    def keep_tensor_checks(entries):
+        return [guard.guard_type == "TENSOR_MATCH" for guard in entries]
+
+    compiled = torch.compile(negate, fullgraph=True, backend=backend,
+                             options={"guard_filter_fn": keep_tensor_checks})
+    value = torch.ones(2)
+    torch.testing.assert_close(compiled(value), -value)
+    with torch.no_grad():
+        torch.testing.assert_close(compiled(value), -value)
+    larger = torch.ones(3)
+    torch.testing.assert_close(compiled(larger), -larger)
+    torch.testing.assert_close(compiled(larger), -larger)
+    assert backend_shapes == [(2,), (3,)]
+
+
+def test_callable_fullgraph_retained_grad_guard_observes_changes():
+    def negate(value):
+        return -value
+
+    grad_modes = []
+
+    def backend(graph, samples):
+        grad_modes.append(torch.is_grad_enabled())
+        return torch.compile(graph, fullgraph=True, backend="jittor")
+
+    def keep_grad_checks(entries):
+        return [guard.guard_type == "GRAD_MODE" for guard in entries]
+
+    value = torch.ones(2)
+    with torch.enable_grad():
+        compiled = torch.compile(negate, fullgraph=True, backend=backend,
+                                 options={"guard_filter_fn": keep_grad_checks})
+        torch.testing.assert_close(compiled(value), -value)
+        with torch.no_grad():
+            torch.testing.assert_close(compiled(value), -value)
+            torch.testing.assert_close(compiled(value), -value)
+    assert grad_modes == [True, False]
+
+
+@pytest.mark.parametrize("make_mask", [lambda guards: [], lambda guards: [None] * len(guards)])
+def test_callable_fullgraph_validates_guard_filter_before_running_backend(make_mask):
+    def negate(value):
+        return -value
+
+    def backend(graph, samples):
+        pytest.fail("A malformed filter must not start backend compilation")
+
+    compiled = torch.compile(negate, fullgraph=True, backend=backend,
+                             options={"guard_filter_fn": make_mask})
+    with pytest.raises(TypeError, match="one bool for every guard"):
+        compiled(torch.ones(2))
