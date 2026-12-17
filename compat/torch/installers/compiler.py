@@ -1390,8 +1390,18 @@ def install(ctx):
             setattr(module, name, getattr(inductor_layout, name))
         setattr(_inductor, suffix, module)
         _modules[module.__name__] = module
+    from ..cache_identity import CacheBase, torch_key
+    _codecache = PermissiveModule("torch._inductor.codecache")
+    _codecache.CacheBase = CacheBase
+    _codecache.torch_key = torch_key
+    _inductor.codecache = _codecache
+    _modules[_codecache.__name__] = _codecache
+    for name, function in (("CacheBase.get_system", CacheBase.get_system), ("torch_key", torch_key)):
+        register_fidelity(
+            "torch._inductor.codecache." + name, function, Fidelity.APPROXIMATE,
+            "Content identity for the installed Jittor compiler and target.")
     g._inductor = _inductor
-    # The rest of inductor -- codecache, compile_fx, pattern_matcher and a
+    # The rest of inductor -- compile_fx, pattern_matcher and a
     # dozen more -- gets imported at module scope by serving stacks whose use
     # of it is gated on a compilation mode this backend never enters. Nothing
     # below runs, so answer those imports rather than failing them; the two
@@ -1412,7 +1422,6 @@ def install(ctx):
         allow=(
             # named by serving stacks at module scope, gated on a compilation
             # mode this backend never enters
-            "torch._inductor.codecache",
             "torch._inductor.compile_fx",
             "torch._inductor.pattern_matcher",
         ))
