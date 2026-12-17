@@ -38,11 +38,13 @@ _METADATA_API = frozenset({
 
 
 class _MetadataOnly:
+    _metadata_api = _METADATA_API
+
     def __getattribute__(self, name):
         # Plain Var methods can access the zero-element holder directly and
         # even rebind it to real storage. Expose only metadata and checked
         # operations on this wrapper.
-        if not name.startswith("_") and name not in _METADATA_API:
+        if not name.startswith("_") and name not in type(self)._metadata_api:
             if name not in object.__getattribute__(self, "__dict__"):
                 raise NotImplementedError("No meta implementation for Tensor.%s" % name)
         return super().__getattribute__(name)

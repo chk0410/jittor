@@ -527,6 +527,7 @@ def compile_static_callable(function, backend):
     import jittor as jt
     import torch
     from jittor._runtime.amp_context import torch_autocast_active
+    from .compiler_metadata import populate_example_values
 
     signature, graph_module = _lower(function, tuple_result=True)
     body = function.__func__ if type(function) is MethodType else function
@@ -563,6 +564,7 @@ def compile_static_callable(function, backend):
                 # A backend may edit its graph before compilation fails. A
                 # retry needs a fresh graph from the original function.
                 attempt, graph_module = graph_module, None
+                populate_example_values(attempt, values)
                 compiled_graph = backend(attempt, list(values))
                 if not callable(compiled_graph):
                     raise TypeError("A callable torch.compile backend must return a callable")

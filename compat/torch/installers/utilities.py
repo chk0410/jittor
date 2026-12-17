@@ -1377,7 +1377,11 @@ def _api_fake_tensor_unset_fake_temporarily():
 
 
 def _api_fake_tensor_is_fake(tensor=None):
-    return False
+    if not isinstance(tensor, FakeTensor):
+        return False
+    from ..compiler_metadata import _CompilerFakeTensor
+
+    return isinstance(tensor, _CompilerFakeTensor)
 
 
 def _api_fake_tensor_maybe_get_fake_mode(t):
@@ -1428,7 +1432,7 @@ def _api_g_set_num_interop_threads(*args, **kwargs):
 _UTILITY_PLACEHOLDERS = frozenset((
     FakeTensor, FakeTensorMode, FunctionalTensor, TorchDispatchMode,
     FlopCounterMode,
-    _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
+    _api_fake_tensor_unset_fake_temporarily,
     _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
     load_url,

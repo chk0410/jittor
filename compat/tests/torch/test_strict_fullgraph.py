@@ -1006,3 +1006,127 @@ def test_callable_fullgraph_does_not_cache_artifact_evicted_during_compile():
 
     assert len(backend_calls) == 2
     assert backend_calls[0] is not backend_calls[1]
+
+
+def test_callable_fullgraph_propagates_storage_free_fx_examples(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, is_fake, maybe_get_fake_mode
+
+    left = torch.ones(2, 3) * 4.0
+    right = torch.ones(2, 3)
+    before_compile = (bool(left.is_finished), bool(right.is_finished))
+    artifacts = []
+
+    def guarded_read(original):
+        def read(value, *args, **kwargs):
+            assert value is not left and value is not right, "compiler metadata touched real input data"
+            return original(value, *args, **kwargs)
+        return read
+
+    for name in ("data_ptr", "item", "numpy", "tolist"):
+        monkeypatch.setattr(torch.Tensor, name, guarded_read(getattr(torch.Tensor, name)))
+
+    def expression(a, b):
+        return -(a + b - b)
+
+    def backend(gm, samples):
+        assert samples[0] is left and samples[1] is right
+        assert (bool(left.is_finished), bool(right.is_finished)) == before_compile
+        assert all(not is_fake(sample) for sample in samples)
+        examples = [node.meta["example_value"] for node in gm.graph.nodes if node.op != "output"]
+        assert len(examples) == 5
+        assert "example_value" not in gm.graph.output_node().meta
+        mode = maybe_get_fake_mode(examples[0])
+        assert isinstance(mode, FakeTensorMode)
+        assert len({id(value.untyped_storage()) for value in examples}) == len(examples)
+        for value in examples:
+            assert isinstance(value, torch.Tensor) and isinstance(value, FakeTensor) and is_fake(value)
+            assert mode.is_our_fake(value) and value.fake_device == value.device == torch.device("cpu")
+            assert value.is_cpu and not value.is_cuda and not value.is_meta
+            assert (tuple(value.shape), value.stride(), value.storage_offset()) == ((2, 3), (3, 1), 0)
+            assert value.dtype == torch.float32 and not value.requires_grad
+            storage = value.untyped_storage()
+            assert storage.device.type == "meta" and storage.nbytes() == 24
+            for read in (value.data_ptr, storage.data_ptr, value.item):
+                with pytest.raises(RuntimeError):
+                    read()
+        metadata_result, = torch.fx.Interpreter(gm).run(*examples[:2])
+        assert mode.is_our_fake(metadata_result)
+        assert metadata_result.shape == examples[-1].shape
+        assert metadata_result.stride() == examples[-1].stride()
+        assert metadata_result.untyped_storage() is not examples[-1].untyped_storage()
+        artifact = torch.compile(gm, fullgraph=True, backend="jittor")
+        artifacts.append(artifact)
+        return artifact
+
+    compiled = torch.compile(expression, fullgraph=True, dynamic=False, backend=backend)
+    torch.testing.assert_close(compiled(left, right), torch.full((2, 3), -4.0))
+    torch.testing.assert_close(compiled(torch.full((2, 3), 5.0), right), torch.full((2, 3), -5.0))
+    assert len(artifacts) == 1 and artifacts[0]._graph_replay.stats["replayed"] == 2
+
+
+def test_callable_fullgraph_examples_handle_scalars_and_duplicate_input_without_holding_data():
+    from weakref import ref
+
+    from torch._subclasses.fake_tensor import UnsupportedFakeTensorException
+
+    saved = []
+
+    def expression(a, b):
+        return 3.0 / (1.0 - a + b)
+
+    def backend(gm, samples):
+        examples = [node.meta["example_value"] for node in gm.graph.nodes if node.op != "output"]
+        assert examples[0] is examples[1]
+        mode = examples[0].fake_mode
+        assert mode.from_tensor(samples[0]) is examples[0]
+        assert mode.from_tensor(examples[-1]) is examples[-1]
+        saved.extend((examples[0], examples[-1]))
+        with pytest.raises(UnsupportedFakeTensorException, match="does not install"):
+            with mode:
+                pass
+        with pytest.raises(UnsupportedFakeTensorException, match="conversion"):
+            examples[0].to("cpu")
+        with pytest.raises(UnsupportedFakeTensorException, match="inference"):
+            examples[0].requires_grad_(True)
+        return gm
+
+    tensor = torch.ones(2, 3)
+    original = ref(tensor)
+    compiled = torch.compile(expression, fullgraph=True, dynamic=False, backend=backend)
+    torch.testing.assert_close(compiled(tensor, tensor), torch.full((2, 3), 3.0))
+    del tensor
+    assert original() is None
+    assert saved[0].untyped_storage() is saved[0].detach().untyped_storage()
+    assert saved[0].untyped_storage() is not saved[0].clone().untyped_storage()
+    assert saved[1].fake_mode is saved[0].fake_mode
+
+
+def test_callable_fullgraph_preserves_view_execution_without_unverified_example_storage():
+    def expression(value):
+        return -value
+
+    def backend(gm, samples):
+        assert all("example_value" not in node.meta for node in gm.graph.nodes)
+        return torch.compile(gm, fullgraph=True, backend="jittor")
+
+    source = torch.arange(4.0).view(2, 2)
+    assert source.is_contiguous() and source.storage_offset() == 0
+    compiled = torch.compile(expression, fullgraph=True, backend=backend)
+    torch.testing.assert_close(compiled(source), -source)
+
+
+def test_static_fake_tensor_separates_logical_cuda_from_meta_storage():
+    from types import SimpleNamespace
+
+    from jittor.compat.torch.compiler_metadata import _CompilerFakeTensorMode
+
+    logical_cuda = torch.device("cuda:2")
+    example = SimpleNamespace(shape=(2, 3), dtype=torch.float32, device=logical_cuda,
+                              element_size=lambda: 4)
+    mode = _CompilerFakeTensorMode(inference=False)
+    fake = mode._make(example, inference=False)
+    result = -fake
+    assert fake.device == result.device == logical_cuda
+    assert fake.is_cuda and not fake.is_cpu and not fake.is_meta
+    assert fake.untyped_storage().device.type == result.untyped_storage().device.type == "meta"
+    assert mode.is_our_fake(result) and result.stride() == (3, 1)
