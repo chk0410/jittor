@@ -1153,6 +1153,15 @@ def _bind_missing(target, name, implementation):
         setattr(target, name, implementation)
 
 
+def _functional_split(tensor, split_size_or_sections, dim=0):
+    from ...tensor_state import compatibility_owner
+    overrides = compatibility_owner(jt).overrides
+    if overrides.has_torch_function((tensor,)):
+        return overrides.handle_torch_function(
+            _functional_split, (tensor,), tensor, split_size_or_sections, dim=dim)
+    return tensor.split(split_size_or_sections, dim)
+
+
 def _tensor_abs(value):
     # Native module-level C functions do not implement Python's descriptor
     # binding protocol; a Tensor method must supply its argument explicitly.
@@ -1783,6 +1792,7 @@ def install_parity(ctx):
             setattr(functional_mod, name, value)
     if hasattr(g, "nn") and hasattr(g.nn, "functional"):
         functional_mod.F = g.nn.functional
+    functional_mod.split = _functional_split
     g.functional = functional_mod
 
 def _special_entr(input):

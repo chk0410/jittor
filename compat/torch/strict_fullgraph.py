@@ -112,6 +112,68 @@ def _lower(function):
     raise RuntimeError("Jittor fullgraph requires a single computed Tensor result")
 
 
+def _slice_flat_view(value, start, stop):
+    if value.ndim != 1 or any(bound is not None and not 0 <= bound < 2**31
+                              for bound in (start, stop)):
+        raise RuntimeError("Jittor fullgraph requires a bounded one-dimensional slice")
+    return value[start:stop]
+
+
+def _view_output_graphs(data_graph, outputs, multiple, dimensions, torch):
+    # A freshly computed cat allocation can be returned by strict replay.
+    # Create views afterwards so replay's output copies cannot break aliasing.
+    aten = torch.ops.aten
+    view_functions = (_read_strided_input, _split_by_shape, _slice_flat_view,
+                      torch.chunk, torch.split, operator.getitem, aten.reshape.default)
+    error = "Jittor fullgraph requires only input-backed views or views of a cat result"
+    roots = []
+    for output in outputs:
+        root = output
+        while root.op != "placeholder" and root.target is not torch.cat:
+            root = root.args[0]
+        roots.append(root)
+    computed_roots = tuple(dict.fromkeys(root for root in roots if root.op != "placeholder"))
+    for node in data_graph.nodes:
+        if (node in dimensions or node.op == "placeholder"
+                or (node.op == "call_method" and node.target in ("view", "unsqueeze"))
+                or (node.op == "call_function" and node.target in view_functions)
+                or (computed_roots and node.op == "call_function" and node.target is torch.cat)):
+            continue
+        raise RuntimeError(error)
+
+    view_graph = Graph()
+    mapped = {node: view_graph.node_copy(node) for node in data_graph.nodes if node.op == "placeholder"}
+    for root in computed_roots:
+        mapped[root] = view_graph.placeholder(root.name)
+    dependencies = set(outputs)
+    for node in reversed(data_graph.nodes):
+        if node in dependencies and node not in mapped:
+            dependencies.update(node.all_input_nodes)
+    for node in data_graph.nodes:
+        if node not in dependencies or node in mapped:
+            continue
+        if node.target is torch.cat:
+            raise RuntimeError(error)
+        if node.target is aten.reshape.default:
+            source, shape = node.args
+            dimensions = tuple(mapped[dim] if isinstance(dim, Node) else dim for dim in shape)
+            mapped[node] = view_graph.call_method("view", (mapped[source], dimensions))
+        else:
+            mapped[node] = view_graph.node_copy(node, mapped.__getitem__)
+    view_graph.output(tuple(mapped[node] for node in outputs) if multiple else mapped[outputs[0]])
+    graph_module = _public_graph_module_class()
+    if computed_roots:
+        data_graph.output(computed_roots)
+        data_graph.eliminate_dead_code()
+        compiled_data = graph_module({}, data_graph)
+    else:
+        compiled_data = None
+    source_names = tuple(node.target for node in data_graph.nodes if node.op == "placeholder")
+    storage_indices = tuple((source_names.index(root.target) if root.op == "placeholder"
+                             else len(source_names) + computed_roots.index(root)) for root in roots)
+    return compiled_data, graph_module({}, view_graph), storage_indices
+
+
 def _lower_fx(graph_module, torch, view_outputs):
     """Validate a functional FX graph before it can reach native execution."""
     aten = torch.ops.aten
@@ -166,36 +228,28 @@ def _lower_fx(graph_module, torch, view_outputs):
                 ):
                     raise RuntimeError("Jittor fullgraph requires read-only positions used only for index_select")
             mapped = tuple(remapped[value] for value in values)
-            graph.output(mapped if multiple else mapped[0])
             index_ranks = {index.target: 1 if index in direct_vectors else None for index in index_inputs}
             # Layout rearrangement only moves BF16 data. Arithmetic needs its
             # own precision contract before it can execute on BF16 arguments.
             lowered_dimensions = {remapped[node] for node in shape_dimensions}
-            view_roots = []
-            if view_outputs:
-                view_functions = (_read_strided_input, _split_by_shape, torch.chunk, torch.split, operator.getitem)
-                if any(
-                    lowered not in lowered_dimensions and lowered.op not in ("placeholder", "output")
-                    and not (lowered.op == "call_method" and lowered.target in ("view", "unsqueeze"))
-                    and not (lowered.op == "call_function" and lowered.target in view_functions)
-                    for lowered in graph.nodes
-                ):
-                    raise RuntimeError("Jittor fullgraph requires only input-backed views")
-                for view in mapped:
-                    while view.op != "placeholder":
-                        view = view.args[0]
-                    view_roots.append(view.target)
             preserves_bfloat16 = (view_outputs or bool(row_selections or lowered_dimensions) or uses_layout_reads) and all(
                 lowered in lowered_dimensions or lowered.op in ("placeholder", "output")
                 or (lowered.op == "call_method" and lowered.target in ("view", "unsqueeze"))
                 or (lowered.op == "call_function" and lowered.target in (
-                    _select_cache_rows, _read_strided_input, _split_by_shape, torch.chunk,
+                    _select_cache_rows, _read_strided_input, _split_by_shape, _slice_flat_view, torch.chunk,
                     torch.split, operator.getitem, torch.cat, aten.clone.default, aten.reshape.default))
                 for lowered in graph.nodes
             )
-            return (inspect.Signature(parameters), _public_graph_module_class()({}, graph),
+            view_graph, storage_indices = None, ()
+            if view_outputs:
+                computation, view_graph, storage_indices = _view_output_graphs(
+                    graph, mapped, multiple, lowered_dimensions, torch)
+            else:
+                graph.output(mapped if multiple else mapped[0])
+                computation = _public_graph_module_class()({}, graph)
+            return (inspect.Signature(parameters), computation,
                     uses_linear or bool(index_inputs) or view_outputs, index_ranks, shape_inputs,
-                    preserves_bfloat16, view_roots)
+                    preserves_bfloat16, view_graph, storage_indices)
         if node.op == "call_function" and (node.target is torch.cat or node.target is aten.cat.default):
             if (len(node.args) not in (1, 2) or set(node.kwargs) - {"dim"}
                     or (len(node.args) == 2 and node.kwargs)):
@@ -215,7 +269,7 @@ def _lower_fx(graph_module, torch, view_outputs):
                         and (node.target is torch.chunk or node.target is aten.chunk.default)))
         is_split = ((node.op == "call_method" and node.target == "split")
                     or (node.op == "call_function" and (
-                        node.target is torch.split or node.target is aten.split_with_sizes.default)))
+                        node.target in (torch.split, torch.functional.split, aten.split_with_sizes.default))))
         if is_chunk or is_split:
             operands = node.args
             operation = "split" if is_split else "chunk"
@@ -285,6 +339,17 @@ def _lower_fx(graph_module, torch, view_outputs):
             if len(node.args) != 2:
                 raise RuntimeError("Jittor fullgraph requires a unit-step final-dimension slice")
             value, selector = node.args
+            if (view_outputs and type(selector) is slice and isinstance(value, Node)
+                    and value in remapped and value not in shape_dimensions
+                    and (selector.step is None or type(selector.step) is int and selector.step == 1)
+                    and all(bound is None or type(bound) is int and 0 <= bound < 2**31
+                            or isinstance(bound, Node) and bound in shape_dimensions
+                            for bound in (selector.start, selector.stop))):
+                bounds = tuple(remapped[bound] if isinstance(bound, Node) else bound
+                               for bound in (selector.start, selector.stop))
+                remapped[node] = graph.call_function(_slice_flat_view, (remapped[value], *bounds))
+                alias_outputs.add(node)
+                continue
             if (not isinstance(value, Node) or value not in remapped or value in shape_dimensions
                     or not isinstance(selector, tuple) or len(selector) != 2
                     or selector[0] is not Ellipsis or type(selector[1]) is not slice):
@@ -340,6 +405,17 @@ def _lower_fx(graph_module, torch, view_outputs):
             remapped[node] = graph.call_function(aten.sym_size.int, (remapped[node.args[0]], node.args[1]))
             shape_dimensions.add(node)
             continue
+        if node.op == "call_function" and node.target is torch.sym_sum:
+            operands = node.args
+            if len(operands) == 1 and isinstance(operands[0], (tuple, list)):
+                operands = operands[0]
+            if not operands or any(not (isinstance(arg, Node) and arg in shape_dimensions)
+                                   and not (type(arg) is int and 0 <= arg < 2**31) for arg in operands):
+                raise RuntimeError("Jittor fullgraph requires shape dimensions for sym_sum")
+            terms = tuple(remapped[arg] if isinstance(arg, Node) else arg for arg in operands)
+            remapped[node] = graph.call_function(torch.sym_sum, terms)
+            shape_dimensions.add(node)
+            continue
         if (node.op == "call_function" and node.target in (operator.mul, operator.add, operator.floordiv)
                 and any(isinstance(arg, Node) and arg in shape_dimensions for arg in node.args)):
             if (len(node.args) != 2
@@ -369,7 +445,7 @@ def _lower_fx(graph_module, torch, view_outputs):
                     or sum(type(dim) is int and dim == -1 for dim in shape) > 1):
                 raise RuntimeError("Jittor fullgraph requires a static reshape")
             dimensions = tuple(remapped[dim] if isinstance(dim, Node) else dim for dim in shape)
-            if view_outputs or (is_method_reshape and node.target == "view"):
+            if is_method_reshape and node.target == "view":
                 remapped[node] = graph.call_method("view", (remapped[value], dimensions))
             else:
                 remapped[node] = graph.call_function(aten.reshape.default, (remapped[value], dimensions))
@@ -433,7 +509,7 @@ def compile_static_cpu(function, *, view_outputs=False):
         if function._has_hooks() or "forward" in vars(function):
             raise RuntimeError("Jittor fullgraph requires an FX module without hooks or forward overrides")
         (signature, graph_module, allows_heterogeneous_shapes, index_ranks,
-         shape_inputs, preserves_bfloat16, view_roots) = _lower_fx(function, torch, view_outputs)
+         shape_inputs, preserves_bfloat16, view_graph, storage_indices) = _lower_fx(function, torch, view_outputs)
     else:
         if view_outputs:
             raise RuntimeError("Jittor fullgraph view outputs require a checked FX module")
@@ -442,8 +518,8 @@ def compile_static_cpu(function, *, view_outputs=False):
         index_ranks = {}
         shape_inputs = set()
         preserves_bfloat16 = False
-        view_roots = []
-    replay = None if view_roots else GraphReplay(graph_module)
+        view_graph, storage_indices = None, ()
+    replay = GraphReplay(graph_module) if graph_module is not None else None
 
     @functools.wraps(function)
     def compiled(*args, **kwargs):
@@ -451,7 +527,7 @@ def compile_static_cpu(function, *, view_outputs=False):
                           or "forward" in vars(function)
                           or vars(function).get("_compiled_forward") is not source_forward):
             raise RuntimeError("Jittor fullgraph FX source changed after compilation")
-        if graph_module._has_hooks():
+        if graph_module is not None and graph_module._has_hooks():
             raise RuntimeError("Jittor fullgraph cannot execute module hooks during capture")
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
@@ -487,18 +563,16 @@ def compile_static_cpu(function, *, view_outputs=False):
         if torch_autocast_active() or jt.flags.amp_reg:
             raise RuntimeError("Jittor fullgraph does not support autocast")
         with _REPLAY_LOCK, jt.flag_scope(use_cuda=0):
-            if view_roots:
-                # This code-generated graph consists only of metadata/view
-                # operations. It must use the actual caller storage rather
-                # than the copies GraphReplay uses for independent results.
-                result = graph_module(*values)
-                outputs = result if isinstance(result, tuple) else (result,)
-                for output, name in zip(outputs, view_roots):
-                    backing = bound.arguments[name]
-                    if output.untyped_storage().data_ptr() != backing.untyped_storage().data_ptr():
-                        raise RuntimeError("Jittor fullgraph view output lost its input storage")
-                return result
-            return replay._call_strict(values)
+            computed = replay._call_strict(values) if replay is not None else ()
+            if view_graph is None:
+                return computed
+            sources = values + computed
+            result = view_graph(*sources)
+            outputs = result if isinstance(result, tuple) else (result,)
+            for output, index in zip(outputs, storage_indices):
+                if output.untyped_storage().data_ptr() != sources[index].untyped_storage().data_ptr():
+                    raise RuntimeError("Jittor fullgraph view output lost its backing storage")
+            return result
 
     if replay is not None:
         compiled._graph_replay = replay

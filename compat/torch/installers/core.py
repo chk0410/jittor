@@ -58,6 +58,16 @@ _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
 
 
+def _sym_sum(*values):
+    if len(values) == 1 and isinstance(values[0], (list, tuple)):
+        values = values[0]
+    from ..tensor_state import compatibility_owner
+    overrides = compatibility_owner(jt).overrides
+    if overrides.has_torch_function(values):
+        return overrides.handle_torch_function(_sym_sum, values, *values)
+    return sum(values)
+
+
 def sign(input):
     """Return -1/0/+1 elementwise, in the input's own dtype.
 
@@ -198,6 +208,7 @@ def install(ctx):
     g.SymInt = SymInt
     g.SymFloat = SymFloat
     g.SymBool = SymBool
+    g.sym_sum = _sym_sum
     g.GradScaler = _GradScaler        # picked up by torch.amp/torch.cuda.amp in the shim
     try:
         import jittor.nn as _jt_nn_top

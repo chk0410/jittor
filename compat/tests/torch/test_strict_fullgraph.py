@@ -788,3 +788,46 @@ def test_symbolic_trace_keeps_explicit_integer_shape_placeholder_type():
     traced = torch.fx.symbolic_trace(forward)
     placeholders = {node.target: node.type for node in traced.graph.nodes if node.op == "placeholder"}
     assert placeholders == {"value": torch.Tensor, "groups": int}
+
+
+def test_gdn_static_view_outputs_share_one_fresh_cat_storage():
+    def forward(qkv: torch.Tensor, tokens: int):
+        sections = torch.functional.split(qkv.view(tokens, 2, 4), [2, 2], dim=-1)
+        left, right = sections[0], sections[1]
+        fused = torch.cat([left.reshape(-1), right.reshape(-1)], dim=0)
+        split = torch.sym_sum([tokens, tokens]) * 2
+        return fused[:split].view(tokens, 4), fused[split:].view(tokens, 4)
+
+    qkv = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
+    graph = torch.fx.symbolic_trace(forward)
+    compiler = torch.compile(graph, backend="jittor", fullgraph=True,
+                             options={"static_view_outputs": True})
+    even, odd = compiler(qkv, 2)
+    assert torch.equal(even, forward(qkv, 2)[0])
+    assert torch.equal(odd, forward(qkv, 2)[1])
+    assert even.untyped_storage().data_ptr() == odd.untyped_storage().data_ptr()
+    assert even.untyped_storage().data_ptr() != qkv.untyped_storage().data_ptr()
+    assert (even.storage_offset(), odd.storage_offset()) == (0, 8)
+    reader = torch.as_strided(even, (1,), (1,), odd.storage_offset())
+    reader.fill_(123)
+    assert odd[0, 0].item() == 123 and qkv[0, 2].item() == 2
+    replacement = compiler(qkv + 10, 2)
+    assert replacement[1][0, 0].item() == 12 and odd[0, 0].item() == 123
+    assert compiler._graph_replay.stats["captured"] == 1
+    assert compiler._graph_replay.stats["replayed"] == 2
+    assert compiler._graph_replay.stats["rebuilt"] == 0
+
+
+def test_sym_sum_accepts_native_concrete_forms_and_torch_function_overrides():
+    assert torch.sym_sum() == torch.sym_sum([]) == 0
+    assert torch.sym_sum(5, -3, 9) == torch.sym_sum((5, -3, 9)) == 11
+    assert torch.sym_sum(2.5, 4) == 6.5
+
+    class Override:
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            assert func is torch.sym_sum
+            assert len(args) == 2 and isinstance(args[0], cls) and args[1] == 2
+            return 91
+
+    assert torch.sym_sum([Override(), 2]) == 91
