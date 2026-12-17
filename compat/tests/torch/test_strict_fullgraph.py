@@ -565,3 +565,55 @@ def test_fullgraph_strided_bfloat16_layout_preserves_words():
     assert result.dtype == torch.bfloat16
     assert torch.equal(result.view(torch.int16), torch.cat((expected, expected), -1))
     assert compiled._graph_replay.stats["replayed"] == 1
+
+
+def _gdn_split_pack_graph(form, *, invalid=None):
+    graph = torch.fx.Graph()
+    flat_qkvz = graph.placeholder("flat_qkvz")
+    qkvz = graph.call_method("view", (flat_qkvz, (-1, 2, 24)))
+    sections = (4, 4, 8, 8) if invalid != "sizes" else (4, -4, 8, 8)
+    if form == "method":
+        split = graph.call_method("split", (qkvz, sections), {"dim": -1})
+    else:
+        split_op = torch.split if form == "functional" else torch.ops.aten.split_with_sizes.default
+        split = graph.call_function(split_op, (qkvz, sections, -1))
+    parts = [graph.call_function(operator.getitem, (split, index))
+             for index in (0, 1, 2, 4 if invalid == "index" else 3)]
+    packed = graph.call_function(torch.cat, (tuple(parts[:3]), -1))
+    z_copy = graph.call_function(torch.cat, ((parts[3], parts[3]), -1))
+    graph.output(parts[0] if invalid == "alias" else (packed, z_copy))
+    return torch.fx.GraphModule({}, graph)
+
+
+@pytest.mark.parametrize("form", ["method", "functional", "aten"])
+def test_fullgraph_gdn_reads_fixed_split_and_repackages_bfloat16(form):
+    compiled = torch.compile(_gdn_split_pack_graph(form), backend="jittor", fullgraph=True)
+    previous = None
+    for shift in (0, 2):
+        words = torch.arange(96, dtype=torch.int16).reshape(2, 48) + shift
+        words[0, :3] = torch.tensor([-32768, 32705, 32640], dtype=torch.int16)
+        value = words.view(torch.bfloat16)
+        packed, z_twice = compiled(value)
+        q, k, v, z = words.view(2, 2, 24).split((4, 4, 8, 8), dim=-1)
+        expected = (torch.cat((q, k, v), -1), torch.cat((z, z), -1))
+        for output, wanted in zip((packed, z_twice), expected):
+            assert output.dtype == torch.bfloat16
+            assert torch.equal(output.view(torch.int16), wanted)
+            assert output.untyped_storage().data_ptr() != value.untyped_storage().data_ptr()
+        if previous is None:
+            previous = (packed, packed.view(torch.int16).clone())
+    assert torch.equal(previous[0].view(torch.int16), previous[1])
+    assert compiled._graph_replay.stats == {
+        "captured": 1, "replayed": 2, "rebuilt": 0, "graph": 0
+    }
+
+
+@pytest.mark.parametrize(
+    ("invalid", "message"),
+    [("sizes", "fixed split sizes"), ("index", "fixed read-only split projections"),
+     ("alias", "independent storage")],
+)
+def test_fullgraph_gdn_declines_invalid_or_escaping_splits(invalid, message):
+    with pytest.raises(RuntimeError, match=message):
+        torch.compile(_gdn_split_pack_graph("functional", invalid=invalid),
+                      backend="jittor", fullgraph=True)

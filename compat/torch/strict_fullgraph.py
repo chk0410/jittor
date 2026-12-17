@@ -113,8 +113,8 @@ def _lower_fx(graph_module, torch):
     parameters = []
     flattened_positions = {}
     row_selections = {}
-    chunk_sequences = set()
-    uses_strided_input = False
+    section_sequences = set()
+    uses_layout_reads = False
     uses_linear = False
     for node in graph_module.graph.nodes:
         if node.op == "placeholder" and not node.args and not node.kwargs:
@@ -145,14 +145,14 @@ def _lower_fx(graph_module, torch):
             mapped = tuple(remapped[value] for value in values)
             graph.output(mapped if multiple else mapped[0])
             index_ranks = {index.target: 1 if index in direct_vectors else None for index in index_inputs}
-            # Cache rearrangement only moves BF16 data. Arithmetic needs its
+            # Layout rearrangement only moves BF16 data. Arithmetic needs its
             # own precision contract before it can execute on BF16 arguments.
-            preserves_bfloat16 = (bool(row_selections) or uses_strided_input) and all(
+            preserves_bfloat16 = (bool(row_selections) or uses_layout_reads) and all(
                 lowered.op in ("placeholder", "output")
                 or (lowered.op == "call_method" and lowered.target in ("view", "unsqueeze"))
                 or (lowered.op == "call_function" and lowered.target in (
-                    _select_cache_rows, _read_strided_input, torch.chunk, operator.getitem,
-                    torch.cat, aten.clone.default))
+                    _select_cache_rows, _read_strided_input, torch.chunk, torch.split,
+                    operator.getitem, torch.cat, aten.clone.default))
                 for lowered in graph.nodes
             )
             return (inspect.Signature(parameters), _public_graph_module_class()({}, graph),
@@ -174,23 +174,42 @@ def _lower_fx(graph_module, torch):
         is_chunk = ((node.op == "call_method" and node.target == "chunk")
                     or (node.op == "call_function"
                         and (node.target is torch.chunk or node.target is aten.chunk.default)))
-        if is_chunk:
+        is_split = ((node.op == "call_method" and node.target == "split")
+                    or (node.op == "call_function" and (
+                        node.target is torch.split or node.target is aten.split_with_sizes.default)))
+        if is_chunk or is_split:
             operands = node.args
+            operation = "split" if is_split else "chunk"
             if (len(operands) not in (2, 3) or set(node.kwargs) - {"dim"}
                     or (len(operands) == 3 and node.kwargs)):
-                raise RuntimeError("Jittor fullgraph requires a static chunk dimension")
-            tensor, count = operands[:2]
+                raise RuntimeError("Jittor fullgraph requires a static " + operation + " dimension")
+            tensor, sections = operands[:2]
             dim = operands[2] if len(operands) == 3 else node.kwargs.get("dim", 0)
+            if is_split:
+                if (not isinstance(sections, (tuple, list)) or len(sections) < 2
+                        or any(type(size) is not int or not 0 < size < 2**31 for size in sections)):
+                    raise RuntimeError("Jittor fullgraph requires fixed split sizes")
+                sections = tuple(sections)
+                count = len(sections)
+                target = torch.split
+                dimension_error = "fixed split sizes in the last dimension"
+                uses_layout_reads = True
+            else:
+                if type(sections) is not int or sections != 2:
+                    raise RuntimeError("Jittor fullgraph requires two chunks in the last dimension")
+                count = sections
+                target = torch.chunk
+                dimension_error = "two chunks in the last dimension"
             if (not isinstance(tensor, Node) or tensor not in remapped or tensor in shape_dimensions
-                    or type(count) is not int or count != 2 or type(dim) is not int or dim != -1):
-                raise RuntimeError("Jittor fullgraph requires two chunks in the last dimension")
+                    or type(dim) is not int or dim != -1):
+                raise RuntimeError("Jittor fullgraph requires " + dimension_error)
             if any(user.op != "call_function" or user.target is not operator.getitem
                    or len(user.args) != 2 or user.args[0] is not node or user.kwargs
-                   or type(user.args[1]) is not int or user.args[1] not in (0, 1)
+                   or type(user.args[1]) is not int or not 0 <= user.args[1] < count
                    for user in node.users):
-                raise RuntimeError("Jittor fullgraph requires fixed read-only chunk projections")
-            remapped[node] = graph.call_function(torch.chunk, (remapped[tensor], count, dim))
-            chunk_sequences.add(node)
+                raise RuntimeError("Jittor fullgraph requires fixed read-only " + operation + " projections")
+            remapped[node] = graph.call_function(target, (remapped[tensor], sections, dim))
+            section_sequences.add(node)
             continue
         if (node.op == "call_function"
                 and (node.target is torch.as_strided or node.target is aten.as_strided.default)):
@@ -210,15 +229,15 @@ def _lower_fx(graph_module, torch):
                 raise RuntimeError("Jittor fullgraph requires a nonnegative integer layout")
             remapped[node] = graph.call_function(
                 _read_strided_input, (remapped[value], tuple(size), tuple(stride), offset))
-            uses_strided_input = True
+            uses_layout_reads = True
             alias_outputs.add(node)
             continue
         if node.kwargs:
             raise RuntimeError("Jittor fullgraph cannot lower keyword arguments")
         if (node.op == "call_function" and node.target is operator.getitem and len(node.args) == 2
-                and isinstance(node.args[0], Node) and node.args[0] in chunk_sequences):
-            chunks, index = node.args
-            remapped[node] = graph.call_function(operator.getitem, (remapped[chunks], index))
+                and isinstance(node.args[0], Node) and node.args[0] in section_sequences):
+            sections, index = node.args
+            remapped[node] = graph.call_function(operator.getitem, (remapped[sections], index))
             alias_outputs.add(node)
             continue
         if node.op == "call_function" and node.target is operator.getitem:
