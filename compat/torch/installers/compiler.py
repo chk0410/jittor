@@ -35,6 +35,7 @@ from ..fx import (
     _LazyGraphCodegen, _force_skip_lazy_graph_module, _make_graph_module,
     _public_graph_module_class, _use_lazy_graph_module,
 )
+from ..fx.split import split_module
 from .factories import _install_empty_like
 
 
@@ -1674,6 +1675,17 @@ def install(ctx):
     _modules["torch.fx._lazy_graph_module"] = _fx_lazy
     _fx._lazy_graph_module = _fx_lazy
     _modules["torch.fx.interpreter"] = _fx_interpreter
+    _fx_passes = _types2.ModuleType("torch.fx.passes")
+    _fx_passes.__path__ = []
+    _fx_split_module = _types2.ModuleType("torch.fx.passes.split_module")
+    _fx_split_module.split_module = split_module
+    _fx_passes.split_module = _fx_split_module
+    _fx.passes = _fx_passes
+    _modules["torch.fx.passes"] = _fx_passes
+    _modules["torch.fx.passes.split_module"] = _fx_split_module
+    register_fidelity(
+        "torch.fx.passes.split_module.split_module", split_module, Fidelity.APPROXIMATE,
+        "Partitions ordered FX graphs with wired submodule inputs, outputs and example metadata.")
     _modules["torch.fx._symbolic_trace"] = _fx_symbolic
     _modules["torch.fx._compatibility"] = _fx_compat
     _fx_experimental = _types2.ModuleType("torch.fx.experimental")

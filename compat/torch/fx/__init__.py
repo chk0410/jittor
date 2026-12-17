@@ -111,6 +111,10 @@ def _public_graph_module_class():
     return _public_graph_module_cls or GraphModule
 
 
+def _is_factory_graph_module(module):
+    return type(module) in (GraphModule, _public_graph_module_cls, _lazy_graph_module_cls)
+
+
 def _make_graph_module(*args, graph_module_cls=None, **kwargs):
     cls = graph_module_cls or _public_graph_module_class()
     return cls(*args, **kwargs)

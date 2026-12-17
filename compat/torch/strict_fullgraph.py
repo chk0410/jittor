@@ -9,7 +9,7 @@ import weakref
 from threading import RLock
 from types import FunctionType, MethodType
 
-from .fx import Graph, GraphModule, Node, _public_graph_module_class
+from .fx import CodeGen, Graph, Node, _LazyGraphCodegen, _is_factory_graph_module, _public_graph_module_class
 
 
 _REPLAY_LOCK = RLock()
@@ -590,14 +590,18 @@ def compile_static_cpu(function, *, view_outputs=False):
     from jittor._runtime.amp_context import torch_autocast_active
     from jittor._runtime.graph_replay import GraphReplay
 
-    source_fx = type(function) in (GraphModule, _public_graph_module_class())
+    source_fx = _is_factory_graph_module(function)
     if source_fx:
-        source_graph = function.graph
-        source_forward = vars(function).get("_compiled_forward")
         if function._has_hooks() or "forward" in vars(function):
             raise RuntimeError("Jittor fullgraph requires an FX module without hooks or forward overrides")
+        source_graph = function.graph
         (signature, graph_module, allows_heterogeneous_shapes, index_ranks,
          shape_inputs, preserves_bfloat16, view_graph, storage_indices) = _lower_fx(function, torch, view_outputs)
+        if isinstance(function, _LazyGraphCodegen):
+            if type(source_graph._codegen) is not CodeGen:
+                raise RuntimeError("Jittor fullgraph requires the standard FX code generator for lazy graphs")
+            _LazyGraphCodegen.real_recompile(function)
+        source_forward = vars(function).get("_compiled_forward")
     else:
         if view_outputs:
             raise RuntimeError("Jittor fullgraph view outputs require a checked FX module")

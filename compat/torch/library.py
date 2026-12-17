@@ -7,6 +7,7 @@ bridge. Mutable dispatch state belongs to the active installation context.
 from __future__ import absolute_import
 
 import re
+from abc import ABC, abstractmethod
 from typing import Any, Optional, Tuple, cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
@@ -125,7 +126,39 @@ class _LibraryAutograd(jt.Function):
                      for slot in self.slots)
 
 
-class _RegisteredOp:
+class OpOverload(ABC):
+    """An executable operator overload exposed through torch._ops."""
+
+    @property
+    @abstractmethod
+    def namespace(self):
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def tags(self):
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def overloadpacket(self):
+        raise NotImplementedError
+
+    @abstractmethod
+    def has_kernel_for_dispatch_key(self, key):
+        raise NotImplementedError
+
+
+class OpOverloadPacket(ABC):
+    """An executable operator packet that exposes registered overloads."""
+
+    @property
+    @abstractmethod
+    def _qualified_op_name(self):
+        raise NotImplementedError
+
+
+class _RegisteredOp(OpOverload, OpOverloadPacket):
     def __init__(self, namespace, name, namespace_obj=None):
         self._namespace = namespace
         self.name = name
@@ -140,6 +173,10 @@ class _RegisteredOp:
         self._backward = None
         self._setup_context = None
         self._overridden_by_integration = None
+
+    @property
+    def _qualified_op_name(self):
+        return f"{self.namespace}::{self.name}"
 
     @property
     def namespace(self):
@@ -236,14 +273,15 @@ class _RegisteredOp:
         return "%s.%s" % (self.namespace, self.name)
 
 
-class _AtenOpOverloadProxy:
+class _AtenOpOverloadProxy(OpOverload):
     """Cached overload identity for ``torch.ops.aten.<name>.<overload>``."""
 
     def __init__(self, name, overload, function, packet=None):
         object.__setattr__(self, "_name", name)
         object.__setattr__(self, "_overload", overload)
         object.__setattr__(self, "_function", function)
-        object.__setattr__(self, "overloadpacket", packet)
+        object.__setattr__(self, "_packet", packet)
+        object.__setattr__(self, "_overloadname", overload)
         object.__setattr__(self, "__name__", "%s.%s" % (name, overload))
         object.__setattr__(self, "__qualname__", "aten.%s.%s" % (name, overload))
         object.__setattr__(self, "__module__", "torch.ops.aten")
@@ -264,6 +302,14 @@ class _AtenOpOverloadProxy:
         )
 
     @property
+    def overloadpacket(self):
+        return self._packet
+
+    def name(self):
+        packet_name = f"aten::{self._name}"
+        return packet_name if self._overloadname == "default" else f"{packet_name}.{self._overloadname}"
+
+    @property
     def namespace(self):
         return "aten"
 
@@ -282,7 +328,7 @@ class _AtenOpOverloadProxy:
         )
 
 
-class _AtenOpProxy:
+class _AtenOpProxy(OpOverloadPacket):
     """A cached unregistered ``torch.ops.aten.<name>`` packet with overload proxies.
 
     Libraries reference aten overloads (``aten.linear.default``,
@@ -313,6 +359,10 @@ class _AtenOpProxy:
                 object.__getattribute__(self, "_function"), self)
             overloads[overload] = proxy
         return proxy
+
+    @property
+    def _qualified_op_name(self):
+        return f"aten::{self._name}"
 
     def __repr__(self):
         return "torch.ops.aten.%s" % object.__getattribute__(self, "_name")
@@ -695,8 +745,8 @@ def install_torch_library(torch_module, modules):
                  "wrap_triton"):
         setattr(library_module, name, globals()[name])
     ops_module = ctx.registry.ensure("torch._ops")
-    ops_module.OpOverload = _RegisteredOp
-    ops_module.OpOverloadPacket = _RegisteredOp
+    ops_module.OpOverload = OpOverload
+    ops_module.OpOverloadPacket = OpOverloadPacket
     ops_module.HigherOrderOperator = HigherOrderOperator
     ops_module.__all__ = ["OpOverload", "OpOverloadPacket", "HigherOrderOperator"]
     modules["torch.library"] = library_module
@@ -732,7 +782,7 @@ def install_torch_library(torch_module, modules):
                           "Dispatch/vmap annotations do not install transforms; no fake context. "
                           "opcheck is unsupported under the configured stub policy.")
     register_api_bindings(ops_module, "torch._ops", ("OpOverload", "OpOverloadPacket"),
-                          Fidelity.APPROXIMATE, "One default overload backed by the native execution graph.")
+                          Fidelity.APPROXIMATE, "ATen and registered operator identities backed by the Jittor dispatcher.")
     register_api_bindings(ops_module, "torch._ops", ("HigherOrderOperator",),
                           Fidelity.UNIMPLEMENTED, "Metadata placeholder; no higher-order dispatch.")
     return library_module

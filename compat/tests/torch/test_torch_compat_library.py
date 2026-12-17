@@ -39,6 +39,7 @@ class TestInferSchema(unittest.TestCase):
         self.assertEqual(packet.overloads(), ["default"])
         self.assertIsInstance(packet, torch._ops.OpOverload)
         self.assertIsInstance(packet, torch._ops.OpOverloadPacket)
+        self.assertEqual(packet._qualified_op_name, "jittor_test::scale")
         self.assertEqual(packet._tags, (torch.Tag.pointwise,))
         self.assertEqual(packet(torch.tensor([3.0]), 4.0).numpy().tolist(), [12.0])
 
@@ -54,6 +55,21 @@ class TestInferSchema(unittest.TestCase):
 
         self.assertIsNone(torch.library.register_autograd("jittor_test::scale", backward))
         self.assertIs(packet._backward, backward)
+
+    def test_aten_packets_and_overloads_have_distinct_dispatch_identities(self):
+        packet = torch.ops.aten.neg
+        self.assertIsInstance(packet, torch._ops.OpOverloadPacket)
+        self.assertNotIsInstance(packet, torch._ops.OpOverload)
+        self.assertEqual(packet._qualified_op_name, "aten::neg")
+        overload = packet.default
+        self.assertIsInstance(overload, torch._ops.OpOverload)
+        self.assertNotIsInstance(overload, torch._ops.OpOverloadPacket)
+        self.assertIs(overload.overloadpacket, packet)
+        self.assertEqual(overload.name(), "aten::neg")
+        self.assertEqual(overload._overloadname, "default")
+        self.assertEqual(torch.ops.aten.add.Tensor.name(), "aten::add.Tensor")
+        self.assertEqual(torch.ops.aten.add.Tensor._overloadname, "Tensor")
+        torch.testing.assert_close(overload(torch.ones(2)), -torch.ones(2))
 
     def test_torch_types_module_replaces_python_types_attribute(self):
         self.assertEqual(torch.types.__name__, "torch.types")
