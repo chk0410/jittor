@@ -29,6 +29,94 @@ def test_fullgraph_cpu_replays_new_inputs_and_preserves_old_outputs():
     }
 
 
+def test_fullgraph_calls_backend_once_and_runs_its_compiled_result():
+    class Arithmetic:
+        def forward(self, *, value):
+            return -value
+
+    calls = []
+    artifacts = []
+
+    def backend(graph_module, examples):
+        calls.append((graph_module, examples))
+        assert torch.is_tensor(examples[0])
+        output, = graph_module.graph.output_node().args
+        assert isinstance(output, tuple) and len(output) == 1
+        artifact = torch.compile(graph_module, backend="jittor", fullgraph=True)
+        artifacts.append(artifact)
+        return artifact
+
+    compiled = torch.compile(backend=backend, fullgraph=True, dynamic=False)(Arithmetic().forward)
+    first = torch.tensor([1., -2.])
+    second = torch.tensor([-3., 4.])
+    assert not calls
+    torch.testing.assert_close(compiled(value=first), torch.tensor([-1., 2.]))
+    torch.testing.assert_close(compiled(value=second), torch.tensor([3., -4.]))
+    assert len(calls) == 1 and calls[0][1][0] is first
+    assert artifacts[0]._graph_replay.stats["captured"] == 1
+    assert artifacts[0]._graph_replay.stats["replayed"] == 2
+    with pytest.raises(RuntimeError, match="shape changed"):
+        compiled(value=torch.ones(3))
+    assert len(calls) == 1
+
+
+def test_fullgraph_callable_rejects_unsupported_code_and_options_before_backend():
+    def unsupported(value):
+        if value.item() > 0:
+            return -value
+        return value
+
+    def backend(graph, examples):
+        pytest.fail("A backend must not receive a partial or unsupported graph")
+
+    with pytest.raises(RuntimeError, match="cannot lower"):
+        torch.compile(unsupported, backend=backend, fullgraph=True)
+
+    def arithmetic(value):
+        return -value
+
+    with pytest.raises(RuntimeError, match="without options"):
+        torch.compile(arithmetic, backend=backend, fullgraph=True,
+                      options={"guard_filter_fn": lambda guards: [False] * len(guards)})
+    with pytest.raises(RuntimeError, match="static fullgraph"):
+        torch.compile(arithmetic, backend=backend, fullgraph=True, dynamic=True)
+    compiled = torch.compile(arithmetic, backend=backend, fullgraph=True)
+    with pytest.raises(RuntimeError, match="without gradients"):
+        compiled(torch.ones(2, requires_grad=True))
+    with pytest.raises(RuntimeError, match="contiguous CPU"):
+        compiled(torch.ones(2).to("meta"))
+
+
+def test_fullgraph_callable_retries_with_a_fresh_graph_after_backend_failure():
+    def arithmetic(value):
+        return -value
+
+    attempts = []
+
+    def backend(graph_module, examples):
+        attempts.append(graph_module)
+        if len(attempts) == 1:
+            graph_module.graph.output_node().args = ((graph_module.graph.placeholder_nodes()[0],),)
+            raise ValueError("backend compilation failed")
+        return torch.compile(graph_module, backend="jittor", fullgraph=True)
+
+    compiled = torch.compile(arithmetic, backend=backend, fullgraph=True)
+    value = torch.tensor([1., -2.])
+    with pytest.raises(ValueError, match="backend compilation failed"):
+        compiled(value)
+    torch.testing.assert_close(compiled(value), torch.tensor([-1., 2.]))
+    assert attempts[0] is not attempts[1]
+
+
+def test_fullgraph_callable_rejects_a_noncallable_backend_result():
+    def arithmetic(value):
+        return -value
+
+    compiled = torch.compile(arithmetic, backend=lambda graph, inputs: None, fullgraph=True)
+    with pytest.raises(TypeError, match="backend must return a callable"):
+        compiled(torch.ones(2))
+
+
 def test_fullgraph_cpu_never_runs_unsupported_user_code(capsys):
     def unsupported(x):
         print("must not execute")

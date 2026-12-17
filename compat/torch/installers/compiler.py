@@ -105,9 +105,24 @@ def compile(model=None, *args, **kwargs):
     the call, with no differentiable caller inputs.
 
     An explicit ``backend="jittor", fullgraph=True`` compiles a static subset
-    of CPU float32 arithmetic and refuses unsupported graphs or inputs.
+    of CPU float32 arithmetic and refuses unsupported graphs or inputs. A
+    callable backend can compile a static, checked arithmetic graph over
+    contiguous CPU float32 inference tensors.
     """
     backend = kwargs.get("backend")
+    if callable(backend) and kwargs.get("fullgraph") is True:
+        if (args or kwargs.get("dynamic") not in (None, False)
+                or kwargs.get("mode") not in (None, "default")
+                or kwargs.get("options") not in (None, {})
+                or set(kwargs) - {"backend", "fullgraph", "dynamic", "mode", "options"}):
+            raise RuntimeError("Jittor callable backend requires static fullgraph compilation without options")
+
+        from ..strict_fullgraph import compile_static_callable
+
+        def compile_function(value):
+            return compile_static_callable(value, backend)
+
+        return compile_function if model is None else compile_function(model)
     if type(backend) is str and backend == "jittor":
         from ..strict_fullgraph import compile_static_cpu
         options = kwargs.get("options")

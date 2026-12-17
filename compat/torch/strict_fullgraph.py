@@ -62,7 +62,7 @@ def _split_by_shape(value, sizes, dim):
     return torch.split(value, sizes, dim)
 
 
-def _lower(function):
+def _lower(function, *, tuple_result=False):
     body = function.__func__ if type(function) is MethodType else function
     if type(body) is not FunctionType or body.__closure__:
         raise RuntimeError("Jittor fullgraph requires a Python function without free variables")
@@ -104,7 +104,7 @@ def _lower(function):
         elif op == "RETURN_VALUE" and len(stack) == 1:
             result = stack.pop()
             if isinstance(result, Node) and result.op == "call_function":
-                graph.output(result)
+                graph.output((result,) if tuple_result else result)
                 return signature, _public_graph_module_class()({}, graph)
             raise RuntimeError("Jittor fullgraph requires a computed Tensor result")
         else:
@@ -494,6 +494,61 @@ def _lower_fx(graph_module, torch, view_outputs):
         else:
             raise RuntimeError("Jittor fullgraph cannot lower this FX target")
     raise RuntimeError("Jittor fullgraph requires a single computed Tensor result")
+
+
+def compile_static_callable(function, backend):
+    """Compile audited tensor arithmetic as one graph through a user backend."""
+    import jittor as jt
+    import torch
+    from jittor._runtime.amp_context import torch_autocast_active
+
+    signature, graph_module = _lower(function, tuple_result=True)
+    lock = RLock()
+    compiled_graph = None
+    input_shape = None
+
+    @functools.wraps(function)
+    def compiled(*args, **kwargs):
+        nonlocal compiled_graph, graph_module, input_shape
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values = tuple(bound.arguments.values())
+        if not values or any(
+                type(value) is not torch.Tensor
+                or value.device.type != "cpu"
+                or value.dtype != torch.float32 or value.requires_grad
+                or value.ndim == 0 or not value.numel()
+                or not value.is_contiguous() or value.storage_offset() != 0
+                for value in values):
+            raise RuntimeError(
+                "Jittor callable fullgraph requires nonempty contiguous CPU "
+                "float32 tensors without gradients or storage offsets")
+        shape = tuple(values[0].shape)
+        if any(tuple(value.shape) != shape for value in values[1:]):
+            raise RuntimeError("Jittor callable fullgraph requires matching input shapes")
+        if torch_autocast_active() or jt.flags.amp_reg:
+            raise RuntimeError("Jittor callable fullgraph does not support autocast")
+
+        with lock:
+            if compiled_graph is None:
+                if graph_module is None:
+                    _, graph_module = _lower(function, tuple_result=True)
+                # A backend may edit its graph before compilation fails. A
+                # retry needs a fresh graph from the original function.
+                attempt, graph_module = graph_module, None
+                result = backend(attempt, list(values))
+                if not callable(result):
+                    raise TypeError("A callable torch.compile backend must return a callable")
+                compiled_graph, input_shape = result, shape
+            elif shape != input_shape:
+                raise RuntimeError("Jittor callable fullgraph input shape changed")
+
+        outputs = compiled_graph(*values)
+        if not isinstance(outputs, tuple) or len(outputs) != 1 or not isinstance(outputs[0], torch.Tensor):
+            raise TypeError("The compiled graph must return one tensor in a tuple")
+        return outputs[0]
+
+    return compiled
 
 
 def compile_static_cpu(function, *, view_outputs=False):
