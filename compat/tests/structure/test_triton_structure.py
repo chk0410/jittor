@@ -17,7 +17,7 @@ import jittor
 from _helpers.child_process import run_python_child
 
 
-_CHILD_MODULES = ("backend", "deploy", "language", "launch")
+_CHILD_MODULES = ("backend", "deploy", "language", "launch", "persistent_launcher")
 
 
 class TestTritonStructure(unittest.TestCase):
@@ -45,7 +45,7 @@ class TestTritonStructure(unittest.TestCase):
         self.assertEqual(
             {path.name for path in package_path.glob("*.py")},
             {"__init__.py", "argument_binding.py", "backend.py", "batch.py", "deploy.py",
-             "fastlaunch.py", "language.py", "launch.py"},
+             "fastlaunch.py", "language.py", "launch.py", "persistent_launcher.py"},
         )
         self.assertFalse((repo_root / "python" / "jittor" / "triton_shim").exists())
 

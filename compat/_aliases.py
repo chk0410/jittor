@@ -53,6 +53,7 @@ COMPAT_ALIASES = {
     "jittor.triton_shim.deploy": "jittor.compat.triton.deploy",
     "jittor.triton_shim.language": "jittor.compat.triton.language",
     "jittor.triton_shim.launch": "jittor.compat.triton.launch",
+    "jittor.triton_shim.persistent_launcher": "jittor.compat.triton.persistent_launcher",
 }
 _TORCH_PARENT_BINDING_EXCEPTIONS = frozenset(("torch.distributed._composable.fsdp.fully_shard",))
 

@@ -1,5 +1,6 @@
 """Compile-cache ownership must last exactly as long as the cached entry."""
 import ast
+from contextvars import ContextVar
 import gc
 from pathlib import Path
 import sys
@@ -9,10 +10,18 @@ import weakref
 from unittest import mock
 
 
-def test_cache_retains_callable_identity_and_releases_it_when_cleared():
+
+def _load_compile(namespace):
     path = Path(__file__).resolve().parents[2] / "triton/backend.py"
-    node = next(n for n in ast.parse(path.read_text()).body
-                if isinstance(n, ast.FunctionDef) and n.name == "_compile")
+    names = {"_compile", "_compile_target"}
+    definitions = [node for node in ast.parse(path.read_text()).body
+                   if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert {definition.name for definition in definitions} == names
+    namespace["_persistent_compilation"] = ContextVar("persistent_triton_test", default=None)
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)
+
+
+def test_cache_retains_callable_identity_and_releases_it_when_cleared():
     compiler = types.ModuleType("triton.compiler")
     compiler.ASTSource = object
     backends = types.ModuleType("triton.backends.compiler")
@@ -35,7 +44,7 @@ def test_cache_retains_callable_identity_and_releases_it_when_cleared():
         "_make_ast_source": lambda cls, kernel, signature, constants, aligned: (kernel, aligned),
         "_ptx_param_count": lambda *args: 0, "JittorTritonError": RuntimeError,
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    _load_compile(namespace)
     with mock.patch.dict(sys.modules, {"triton.compiler": compiler,
                                        "triton.backends.compiler": backends}):
         kernel = Kernel("first")
@@ -54,9 +63,6 @@ def test_cache_retains_callable_identity_and_releases_it_when_cleared():
 
 
 def test_cache_distinguishes_constexpr_types_and_float_bit_patterns():
-    path = Path(__file__).resolve().parents[2] / "triton/backend.py"
-    node = next(n for n in ast.parse(path.read_text()).body
-                if isinstance(n, ast.FunctionDef) and n.name == "_compile")
     compiler = types.ModuleType("triton.compiler")
     compiler.ASTSource = object
     backends = types.ModuleType("triton.backends.compiler")
@@ -81,7 +87,7 @@ def test_cache_distinguishes_constexpr_types_and_float_bit_patterns():
         "_make_ast_source": lambda cls, kernel, signature, constants, aligned: (kernel, constants),
         "_ptx_param_count": lambda *args: 0, "JittorTritonError": RuntimeError,
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    _load_compile(namespace)
     with mock.patch.dict(sys.modules, {"triton.compiler": compiler,
                                        "triton.backends.compiler": backends}):
         kernel = Kernel()
