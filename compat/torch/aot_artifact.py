@@ -139,6 +139,16 @@ class CompiledFxGraphConstantsWithGm:
 
 class FxGraphCache:
     @staticmethod
+    def _get_shape_env():
+        from .legacy_fx_compiler import AOTAutogradCache
+
+        return AOTAutogradCache._get_shape_env()
+
+    @staticmethod
+    def _check_can_cache(graph, example_inputs):
+        _compile_metadata(graph, example_inputs)
+
+    @staticmethod
     def _lookup_graph(key, example_inputs, local, remote_cache, constants, evaluate_guards=None):
         """Check the exact static graph and input ABI before loading a local artifact."""
         if not local or remote_cache is not None or evaluate_guards is not None:
@@ -147,6 +157,9 @@ class FxGraphCache:
         if not cache_dir:
             raise ValueError("Checked FX cache lookup requires TORCHINDUCTOR_CACHE_DIR")
         metadata = _compile_metadata(constants.gm, example_inputs)
+        shape_env = FxGraphCache._get_shape_env()
+        if type(shape_env) is tuple and shape_env != tuple(tuple(arg.shape) for arg in example_inputs):
+            return None, {"cache_state": "miss"}
         if key != _key(metadata) or not (Path(cache_dir) / key).is_dir():
             return None, {"cache_state": "miss"}
         return load_checked_fx(cache_dir, key), {"cache_state": "hit"}

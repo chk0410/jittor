@@ -90,3 +90,50 @@ def test_slots_follow_fx_parameter_order_when_placeholder_is_between_operations(
     artifact = compile_checked_fx(source, examples, tmp_path)
     loaded = load_checked_fx(tmp_path, artifact._fx_graph_cache_key)
     torch.testing.assert_close(loaded.unboxed(*inputs), torch.tensor([-1.0, 7.0]))
+
+
+def test_checked_compiler_entry_dispatches_native_compile_and_hash(tmp_path, monkeypatch):
+    from torch._inductor.codecache import compiled_fx_graph_hash
+    from torch._inductor.compile_fx import compile_fx, compile_fx_inner
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    inputs = [torch.tensor([2.0, -5.0]), torch.tensor([1.0, 2.0])]
+    graph = graph_for(tuple_result=False)
+    key, _ = compiled_fx_graph_hash(graph, inputs)
+    calls = []
+
+    def inner(graph_to_compile, examples):
+        outcome = compile_fx_inner(graph_to_compile, examples)
+        calls.append(outcome._fx_graph_cache_key)
+        return outcome
+
+    compiled = compile_fx(graph, inputs, inner_compile=inner,
+                          config_patches={"fx_graph_remote_cache": False})
+    assert calls == [key] and (tmp_path / key / "kernel.so").is_file()
+    torch.testing.assert_close(compiled(*inputs), torch.tensor([-3.0, 3.0]))
+    with pytest.raises(NotImplementedError, match="local, untuned"):
+        compile_fx(graph, inputs, config_patches={"max_autotune": True})
+    with pytest.raises(NotImplementedError, match="pre_grad_custom_pass"):
+        compile_fx(graph, inputs, config_patches={"pre_grad_custom_pass": lambda x: x})
+
+
+def test_checked_autograd_cache_key_scope_and_names():
+    from torch._functorch import config
+    from torch._functorch._aot_autograd.autograd_cache import autograd_cache_key
+
+    inputs = [torch.tensor([2.0, -5.0]), torch.tensor([1.0, 2.0])]
+    graph = graph_for(tuple_result=False)
+    other = graph_for(tuple_result=False)
+    next(iter(other.graph.nodes)).target = "renamed"
+    original, _ = autograd_cache_key(graph, inputs, None)
+    renamed, _ = autograd_cache_key(other, inputs, None)
+    assert original != renamed
+    with config.patch("autograd_cache_normalize_inputs", True):
+        normalized, _ = autograd_cache_key(graph, inputs, None)
+        assert normalized == autograd_cache_key(other, inputs, None)[0]
+        with config.patch(enable_remote_autograd_cache=True):
+            with pytest.raises(NotImplementedError, match="enable_remote_autograd_cache"):
+                autograd_cache_key(graph, inputs, None)
+        assert not config.enable_remote_autograd_cache
+    assert not config.autograd_cache_normalize_inputs
+    assert autograd_cache_key(graph, inputs, None)[0] == original

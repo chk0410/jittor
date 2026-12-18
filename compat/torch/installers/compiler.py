@@ -1339,12 +1339,11 @@ def install(ctx):
     _custom_graph_pass.CustomGraphPassType = _typing.Union[
         CustomGraphPass, _typing.Callable, type(None)]
     _inductor.custom_graph_pass = _custom_graph_pass
-    # torch._inductor.config: read and written by serving stacks that decide
-    # graph partitioning from it (vLLM sets custom_should_partition_ops and
-    # reads triton.cudagraphs). There is no inductor behind the shim, so these
-    # are settings nothing acts on -- but the module has to exist and hold them,
-    # or `import torch._inductor.config` fails outright.
-    _inductor_config = _types2.ModuleType("torch._inductor.config")
+    # Compiler configuration is scoped and checked for the CPU executable
+    # cache. The legacy capability/partition attributes below are still read
+    # by callers deciding how to construct a graph.
+    from .. import legacy_fx_compiler
+    _inductor_config = legacy_fx_compiler.inductor_config()
     _inductor_config.custom_should_partition_ops = []
     # torchao reads this at module scope and only treats "EXHAUSTIVE" as the
     # opt-in tuning mode; upstream's default is "DEFAULT".
@@ -1399,6 +1398,7 @@ def install(ctx):
     _codecache = PermissiveModule("torch._inductor.codecache")
     _codecache.CacheBase = CacheBase
     _codecache.FxGraphCache = FxGraphCache
+    _codecache.compiled_fx_graph_hash = legacy_fx_compiler.compiled_fx_graph_hash
     _codecache.torch_key = torch_key
     register_fidelity(
         "torch._inductor.codecache.FxGraphCache._lookup_graph", FxGraphCache._lookup_graph,
@@ -1409,12 +1409,23 @@ def install(ctx):
         register_fidelity(
             "torch._inductor.codecache." + name, function, Fidelity.APPROXIMATE,
             "Content identity for the installed Jittor compiler and target.")
+    _compile_fx = PermissiveModule("torch._inductor.compile_fx")
+    _compile_fx.compile_fx = legacy_fx_compiler.compile_fx
+    _compile_fx.compile_fx_inner = legacy_fx_compiler.compile_fx_inner
+    _compile_fx.graph_returns_tuple = legacy_fx_compiler.graph_returns_tuple
+    _inductor.compile_fx = _compile_fx
+    _modules[_compile_fx.__name__] = _compile_fx
+    register_fidelity(
+        "torch._inductor.compile_fx.compile_fx", _compile_fx.compile_fx,
+        Fidelity.APPROXIMATE, "Compiles checked static CPU FX arithmetic to a local executable.")
     g._inductor = _inductor
-    # The rest of inductor -- compile_fx, pattern_matcher and a
-    # dozen more -- gets imported at module scope by serving stacks whose use
-    # of it is gated on a compilation mode this backend never enters. Nothing
-    # below runs, so answer those imports rather than failing them; the two
-    # modules above keep their real definitions.
+    _guards = PermissiveModule("torch._guards")
+    _guards.TracingContext = legacy_fx_compiler.TracingContext
+    _guards._TLS = legacy_fx_compiler._TLS
+    _modules[_guards.__name__] = _guards
+    g._guards = _guards
+    # Remaining gated imports are handled through the bounded permissive
+    # finder. The executable compiler above owns its real entry points.
     # Only the modules downstream code is KNOWN to reference at import time get
     # fabricated; everything else under the prefix raises a normal ImportError.
     # Fabricating a whole namespace answered `from torch.fx.passes.shape_prop
@@ -1431,7 +1442,6 @@ def install(ctx):
         allow=(
             # named by serving stacks at module scope, gated on a compilation
             # mode this backend never enters
-            "torch._inductor.compile_fx",
             "torch._inductor.pattern_matcher",
         ))
     # The rest of torch's compile-and-dispatch internals, for the same reason:
@@ -1818,6 +1828,7 @@ def install(ctx):
 
     _dynamo_utils.compilation_time_metrics = compilation_time_metrics
     _dynamo_utils.dynamo_timed = dynamo_timed
+    _dynamo_utils.get_metrics_context = _functools.partial(dynamo_timed, "compile_metrics")
     _dynamo_utils.lazy_format_graph_code = _lazy_format_graph_code
     _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
@@ -1844,6 +1855,20 @@ def install(ctx):
     _twh.TransformGetItemToIndex = TransformGetItemToIndex
     _modules["torch._dynamo._trace_wrapped_higher_order_op"] = _twh
     _functorch_pkg = _types2.ModuleType("torch._functorch")
+    _functorch_pkg.__path__ = []
+    _functorch_pkg.config = legacy_fx_compiler.functorch_config()
+    _aot_autograd = _types2.ModuleType("torch._functorch._aot_autograd")
+    _aot_autograd.__path__ = []
+    _autograd_cache = _types2.ModuleType(_aot_autograd.__name__ + ".autograd_cache")
+    _autograd_cache.AOTAutogradCache = legacy_fx_compiler.AOTAutogradCache
+    _autograd_cache.autograd_cache_key = legacy_fx_compiler.autograd_cache_key
+    register_fidelity(
+        _autograd_cache.__name__ + ".autograd_cache_key", _autograd_cache.autograd_cache_key,
+        Fidelity.APPROXIMATE, "Builds a verified key for a forward-only static CPU FX partition.")
+    _aot_autograd.autograd_cache = _autograd_cache
+    _functorch_pkg._aot_autograd = _aot_autograd
+    for _aot_module in (_functorch_pkg.config, _aot_autograd, _autograd_cache):
+        _modules[_aot_module.__name__] = _aot_module
     _functorch_vmap = _types2.ModuleType("torch._functorch.vmap")
     _functorch_vmap._maybe_remove_batch_dim = _api_functorch_vmap__maybe_remove_batch_dim
     _functorch_vmap._add_batch_dim = _api_functorch_vmap__add_batch_dim

@@ -100,6 +100,8 @@ def torch_key():
     sources = {
         "cache_identity": Path(__file__),
         "compiler": compat / "installers/compiler.py",
+        "legacy_fx_compiler": compat / "legacy_fx_compiler.py",
+        "aot_artifact": compat / "aot_artifact.py",
         "frontend": compat / "strict_fullgraph.py",
         "guards": compat / "compiler_guards.py",
         "metadata": compat / "compiler_metadata.py",
