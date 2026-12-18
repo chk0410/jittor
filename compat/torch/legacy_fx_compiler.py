@@ -1,5 +1,6 @@
 """Local, forward-only compiler entry points for a checked CPU FX graph."""
 
+import copy
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,7 +13,11 @@ from .aot_artifact import CheckedFxArtifact, _compile_metadata, _key, _program, 
 _LOCAL_INDUCTOR_POLICY = dict(
     fx_graph_cache=True, fx_graph_remote_cache=False, force_disable_caches=False,
     max_autotune=False, coordinate_descent_tuning=False,
+    enable_auto_functionalized_v2=False, size_asserts=False, alignment_asserts=False,
+    scalar_asserts=False, nan_asserts=False, epilogue_fusion=True,
+    **{"cpp.dynamic_threads": True},
 )
+_GRAPH_PASSES = ("pre_grad_custom_pass", "post_grad_custom_post_pass")
 
 
 class ScopedCompilerConfig(ModuleType):
@@ -46,6 +51,9 @@ class ScopedCompilerConfig(ModuleType):
             if name == "_cache_config_ignore_prefix":
                 if type(value) is not list or any(type(prefix) is not str or not prefix for prefix in value):
                     raise TypeError("Compiler cache ignore prefixes must be a list of nonempty strings")
+            elif name in _GRAPH_PASSES:
+                if value is not None and (not callable(value) or not callable(getattr(value, "uuid", None))):
+                    raise TypeError(f"Compiler option {name!r} requires a graph pass with a UUID")
             elif type(value) is not bool:
                 raise TypeError(f"Compiler option {name!r} requires a bool")
 
@@ -82,7 +90,8 @@ class ScopedCompilerConfig(ModuleType):
 
 def inductor_config():
     return ScopedCompilerConfig(
-        "torch._inductor.config", **_LOCAL_INDUCTOR_POLICY,
+        "torch._inductor.config", **_LOCAL_INDUCTOR_POLICY, dce=False,
+        pre_grad_custom_pass=None, post_grad_custom_post_pass=None,
         _cache_config_ignore_prefix=[
             "pre_grad_custom_pass", "post_grad_custom_post_pass",
             "fx_graph_cache", "fx_graph_remote_cache",
@@ -101,11 +110,32 @@ def functorch_config():
 _TLS = local()
 
 
+def _mode_from_inputs(inputs):
+    from .compiler_metadata import _CompilerFakeTensor
+
+    modes = {value.fake_mode for value in inputs if isinstance(value, _CompilerFakeTensor)}
+    if len(modes) > 1:
+        raise ValueError("Checked FX inputs belong to different FakeTensor modes")
+    return next(iter(modes), None)
+
+
+def detect_fake_mode(inputs=None):
+    context = TracingContext.try_get()
+    mode = None if context is None else context.fake_mode
+    direct = _mode_from_inputs(inputs) if inputs is not None else None
+    if direct is not None and mode is not None and direct is not mode:
+        raise ValueError("Checked FX tracing context and inputs disagree on the FakeTensor mode")
+    return mode if direct is None else direct
+
+
 class TracingContext:
     """The active static input contract of a checked FX compilation."""
 
-    def __init__(self, inputs):
+    def __init__(self, inputs, recipe=None, lowered=None):
         self.shape_env = tuple(tuple(tensor.shape) for tensor in inputs)
+        self.fake_mode = _mode_from_inputs(inputs)
+        self.recipe = recipe
+        self.lowered = lowered
 
     @classmethod
     def try_get(cls):
@@ -138,7 +168,7 @@ class AOTAutogradCache:
         policy = torch._functorch.config.settings()
         normalized = policy.pop("autograd_cache_normalize_inputs")
         cls.check_policy(policy)
-        artifact = _compile_metadata(graph, inputs)
+        artifact = _partition_metadata(graph, inputs)
         names = [] if normalized else [node.target for node in graph.graph.nodes if node.op == "placeholder"]
         key = _key({"artifact": artifact, "inputs": names,
                     "policy": torch._inductor.config.save_config_portable()})
@@ -155,8 +185,14 @@ def autograd_cache_key(graph, example_inputs, config, compiler_config_extra=None
     return AOTAutogradCache.key(graph, example_inputs, config, compiler_config_extra)
 
 
+def _partition_metadata(graph, example_inputs):
+    context = TracingContext.try_get()
+    recipe = context.recipe if context is not None and context.lowered is graph else None
+    return _compile_metadata(graph, example_inputs, recipe=recipe)
+
+
 def compiled_fx_graph_hash(graph, example_inputs):
-    metadata = _compile_metadata(graph, example_inputs)
+    metadata = _partition_metadata(graph, example_inputs)
     return _key(metadata), metadata
 
 
@@ -172,11 +208,43 @@ def compile_fx_inner(graph, example_inputs):
     cache_root = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
     if not cache_root:
         raise ValueError("Checked FX compilation requires TORCHINDUCTOR_CACHE_DIR")
-    expected, _ = torch._inductor.codecache.compiled_fx_graph_hash(graph, example_inputs)
-    artifact = compile_checked_fx(graph, example_inputs, cache_root)
+    expected, metadata = torch._inductor.codecache.compiled_fx_graph_hash(graph, example_inputs)
+    artifact = compile_checked_fx(graph, example_inputs, cache_root, recipe=metadata.get("recipe"))
     if artifact._fx_graph_cache_key != expected:
         raise RuntimeError("Checked FX executable identity differs from its graph key")
     return artifact
+
+
+def _apply_graph_passes(graph, inputs, callbacks, dce):
+    if not any(callbacks.values()) and not dce:
+        return graph, None
+    source = _compile_metadata(graph, inputs)
+    lowered = copy.deepcopy(graph)
+    pre, post = (callbacks[name] for name in _GRAPH_PASSES)
+    identities = {}
+    for name, graph_pass in callbacks.items():
+        if graph_pass is not None:
+            identity = graph_pass.uuid()
+            if type(identity) is not str or not identity:
+                raise NotImplementedError(f"Checked FX graph pass {name!r} requires a stable string UUID")
+            identities[name] = identity
+    if pre is not None:
+        if pre(lowered.graph) is not None:
+            raise TypeError("Checked FX pre-grad pass must modify its graph in place")
+        lowered.graph.lint()
+    if dce:
+        lowered.graph.eliminate_dead_code()
+    _compile_metadata(lowered, inputs)
+    if post is not None:
+        if post(lowered.graph) is not None:
+            raise TypeError("Checked FX post-grad pass must modify its graph in place")
+        lowered.graph.lint()
+    target = _compile_metadata(lowered, inputs)
+    source_args = tuple(node.target for node in graph.graph.placeholder_nodes())
+    target_args = tuple(node.target for node in lowered.graph.placeholder_nodes())
+    if source_args != target_args or target["program"][3] != source["program"][3]:
+        raise NotImplementedError("Checked FX passes changed the partition's call signature")
+    return lowered, {"source": _key(source), "passes": identities, "dce": dce}
 
 
 def compile_fx(graph, example_inputs, *, inner_compile=None, config_patches=None):
@@ -185,15 +253,25 @@ def compile_fx(graph, example_inputs, *, inner_compile=None, config_patches=None
     config = torch._inductor.config
     autograd_cache = torch._functorch._aot_autograd.autograd_cache
     autograd_cache.AOTAutogradCache.check_policy(torch._functorch.config.settings())
-    with config.patch(config_patches), TracingContext(example_inputs).activate():
+    with config.patch(config_patches):
         policy = config.settings()
-        policy.pop("_cache_config_ignore_prefix")
+        ignored = policy.pop("_cache_config_ignore_prefix")
+        callbacks = {name: policy.pop(name) for name in _GRAPH_PASSES}
+        for name, graph_pass in callbacks.items():
+            if graph_pass is not None and not name.startswith(tuple(ignored)):
+                raise NotImplementedError("Custom graph pass identity must be recorded separately")
+        dce = policy.pop("dce")
+        # This compiler emits a single untuned arithmetic loop. The boxed
+        # entry validates its ABI independently of optional native assert code.
+        # Mutable or otherwise unsupported graphs fail before executing passes.
         if policy != _LOCAL_INDUCTOR_POLICY:
             raise NotImplementedError("Checked FX requires the local, untuned CPU executable cache")
-        autograd_cache.autograd_cache_key(graph, example_inputs, None)
-        torch._inductor.codecache.FxGraphCache._check_can_cache(graph, example_inputs)
-        compiler = compile_fx_inner if inner_compile is None else inner_compile
-        artifact = compiler(graph, example_inputs)
-        if not isinstance(artifact, CheckedFxArtifact):
-            raise TypeError("Checked FX compiler must return a validated executable artifact")
-        return artifact.unboxed
+        lowered, recipe = _apply_graph_passes(graph, example_inputs, callbacks, dce)
+        with TracingContext(example_inputs, recipe=recipe, lowered=lowered).activate():
+            autograd_cache.autograd_cache_key(lowered, example_inputs, None)
+            torch._inductor.codecache.FxGraphCache._check_can_cache(lowered, example_inputs)
+            compiler = compile_fx_inner if inner_compile is None else inner_compile
+            artifact = compiler(lowered, example_inputs)
+            if not isinstance(artifact, CheckedFxArtifact):
+                raise TypeError("Checked FX compiler must return a validated executable artifact")
+            return artifact.unboxed

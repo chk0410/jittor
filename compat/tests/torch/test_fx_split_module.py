@@ -129,3 +129,25 @@ def test_checked_lazy_compiler_rejects_custom_codegen_without_running_it():
     with pytest.raises(RuntimeError, match="standard FX code generator"):
         torch.compile(child, fullgraph=True, backend="jittor")
     assert child._compiled_forward is None
+
+
+def test_fx_registered_children_survive_direct_callable_shadow():
+    child_graph = torch.fx.Graph()
+    child_arg = child_graph.placeholder("x")
+    child_graph.output(child_arg)
+    child = torch.fx.GraphModule({}, child_graph)
+
+    root_graph = torch.fx.Graph()
+    root_arg = root_graph.placeholder("x")
+    root_graph.output(root_graph.call_module("child", (root_arg,)))
+    root = torch.fx.GraphModule({"child": child}, root_graph)
+
+    shadow = lambda x: -x
+    root.__dict__["child"] = shadow
+    assert root.child is shadow
+    assert dict(root.named_children()) == {"child": child}
+    assert root(torch.tensor([3.0])).tolist() == [-3.0]
+    root.child = child
+    assert root(torch.tensor([3.0])).tolist() == [3.0]
+    del root.child
+    assert not list(root.named_children())

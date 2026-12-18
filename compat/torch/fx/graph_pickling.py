@@ -27,7 +27,7 @@ _BUILTIN_TYPES = {kind.__name__: kind for kind in (
 _LOAD_MODE = ContextVar("static_graph_pickler_mode", default=None)
 _GENERATED_MODULE_STATE = {
     "_modules", "_parameters", "_buffers", "_class_name", "_compiled_forward",
-    "_graph", "_lazy_python_code",
+    "_graph", "_lazy_python_code", "_fx_registered_children",
 }
 _GENERATED_GRAPH_STATE = {
     "_root", "_used_names", "_insert", "_len", "_owning_module",

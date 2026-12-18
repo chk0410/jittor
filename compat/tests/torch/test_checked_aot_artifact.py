@@ -113,7 +113,7 @@ def test_checked_compiler_entry_dispatches_native_compile_and_hash(tmp_path, mon
     torch.testing.assert_close(compiled(*inputs), torch.tensor([-3.0, 3.0]))
     with pytest.raises(NotImplementedError, match="local, untuned"):
         compile_fx(graph, inputs, config_patches={"max_autotune": True})
-    with pytest.raises(NotImplementedError, match="pre_grad_custom_pass"):
+    with pytest.raises(TypeError, match="pre_grad_custom_pass"):
         compile_fx(graph, inputs, config_patches={"pre_grad_custom_pass": lambda x: x})
 
 
@@ -159,3 +159,54 @@ def test_portable_config_filters_keys_without_hiding_unsafe_compile_choices(tmp_
     with pytest.raises(TypeError, match="ignore prefixes"):
         with config.patch("_cache_config_ignore_prefix", "max_autotune"):
             pass
+
+
+def test_passes_execute_and_cache_rebinds_to_the_unmodified_source(tmp_path, monkeypatch):
+    from torch._inductor.compile_fx import compile_fx, compile_fx_inner
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    source = graph_for(tuple_result=False)
+    inputs = [torch.tensor([2.0, -5.0]), torch.tensor([1.0, 2.0])]
+    calls = []
+
+    class PrePass:
+        def uuid(self):
+            return "test-multiply-pre-pass"
+
+        def __call__(self, graph):
+            calls.append("pre")
+            for node in graph.nodes:
+                if node.target is operator.add:
+                    node.target = operator.mul
+
+    class PostPass:
+        def uuid(self):
+            return "test-shape-post-pass"
+
+        def __call__(self, graph):
+            calls.append("post")
+            assert any(node.target is operator.mul for node in graph.nodes)
+
+    handles = []
+
+    def inner(graph, input_examples):
+        artifact = compile_fx_inner(graph, input_examples)
+        handles.append(artifact._fx_graph_cache_key)
+        return artifact
+
+    compiled = compile_fx(source, inputs, inner_compile=inner, config_patches={
+        "pre_grad_custom_pass": PrePass(), "post_grad_custom_post_pass": PostPass(),
+        "dce": True, "enable_auto_functionalized_v2": False,
+    })
+    torch.testing.assert_close(compiled(*inputs), torch.tensor([-2.0, 10.0]))
+    assert calls == ["pre", "post"]
+    assert any(node.target is operator.add for node in source.graph.nodes)
+    key, = handles
+    hit, status = FxGraphCache._lookup_graph(key, inputs, True, None, CompiledFxGraphConstantsWithGm(source))
+    assert status["cache_state"] == "hit"
+    torch.testing.assert_close(hit(inputs)[0], torch.tensor([-2.0, 10.0]))
+    assert calls == ["pre", "post"]
+    wrong = CompiledFxGraphConstantsWithGm(graph_for(operator.sub, tuple_result=False))
+    assert FxGraphCache._lookup_graph(key, inputs, True, None, wrong) == (None, {"cache_state": "miss"})
+    with pytest.raises(NotImplementedError, match="local, untuned"):
+        compile_fx(source, inputs, config_patches={"enable_auto_functionalized_v2": True})

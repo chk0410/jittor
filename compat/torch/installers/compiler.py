@@ -1415,6 +1415,13 @@ def install(ctx):
     _compile_fx.graph_returns_tuple = legacy_fx_compiler.graph_returns_tuple
     _inductor.compile_fx = _compile_fx
     _modules[_compile_fx.__name__] = _compile_fx
+    from .. import inductor_patterns
+    _pattern_matcher = PermissiveModule("torch._inductor.pattern_matcher")
+    for name in ("CallFunctionVarArgs", "Match", "PatternMatcherPass", "register_graph_pattern",
+                 "register_replacement", "stable_topological_sort"):
+        setattr(_pattern_matcher, name, getattr(inductor_patterns, name))
+    _inductor.pattern_matcher = _pattern_matcher
+    _modules[_pattern_matcher.__name__] = _pattern_matcher
     register_fidelity(
         "torch._inductor.compile_fx.compile_fx", _compile_fx.compile_fx,
         Fidelity.APPROXIMATE, "Compiles checked static CPU FX arithmetic to a local executable.")
@@ -1437,6 +1444,7 @@ def install(ctx):
     g._inductor = _inductor
     _guards = PermissiveModule("torch._guards")
     _guards.TracingContext = legacy_fx_compiler.TracingContext
+    _guards.detect_fake_mode = legacy_fx_compiler.detect_fake_mode
     _guards._TLS = legacy_fx_compiler._TLS
     _modules[_guards.__name__] = _guards
     g._guards = _guards
@@ -1458,7 +1466,6 @@ def install(ctx):
         allow=(
             # named by serving stacks at module scope, gated on a compilation
             # mode this backend never enters
-            "torch._inductor.pattern_matcher",
         ))
     # The rest of torch's compile-and-dispatch internals, for the same reason:
     # imported at module scope by code whose use of them is gated on a compiled

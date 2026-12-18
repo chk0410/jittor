@@ -38,6 +38,7 @@ class GraphModule(jt.nn.Module):
                 graph = Tracer().trace(root)
         if not isinstance(graph, Graph):
             raise TypeError("graph must be a torch.fx.Graph")
+        self.__dict__["_fx_registered_children"] = OrderedDict()
         self.__dict__["_class_name"] = class_name
         self.__dict__["_compiled_forward"] = None
         self.__dict__["_graph"] = graph
@@ -100,6 +101,32 @@ class GraphModule(jt.nn.Module):
             self.recompile()
             compiled = self.__dict__["_compiled_forward"]
         return compiled(self, *args, **kwargs)
+
+    def __setattr__(self, name, value):
+        super(GraphModule, self).__setattr__(name, value)
+        registered = vars(self).get("_fx_registered_children")
+        if registered is not None:
+            if isinstance(value, jt.nn.Module):
+                registered[name] = value
+            else:
+                registered.pop(name, None)
+
+    def __delattr__(self, name):
+        super(GraphModule, self).__delattr__(name)
+        vars(self).get("_fx_registered_children", {}).pop(name, None)
+
+    def named_children(self):
+        # A compiler can shadow a registered child through __dict__ while
+        # retaining the original module for traversal, as torch.nn.Module does.
+        registered = vars(self).get("_fx_registered_children")
+        if registered is None:
+            yield from super(GraphModule, self).named_children()
+            return
+        seen = set()
+        for name, module in registered.items():
+            if id(module) not in seen:
+                seen.add(id(module))
+                yield name, module
 
     def add_submodule(self, target, module):
         """Register ``module`` at the (possibly dotted) ``target`` path."""

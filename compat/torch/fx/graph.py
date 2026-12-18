@@ -253,6 +253,17 @@ class Graph(object):
                 if n.op == op and (target is None or n.target == target)]
 
     # -- mutation ---------------------------------------------------------
+    def _reorder_nodes(self, ordered):
+        if len(ordered) != self._len or set(ordered) != set(self.nodes):
+            raise ValueError("FX node reorder must preserve graph membership")
+        previous = self._root
+        for node in ordered:
+            previous._next = node
+            node._prev = previous
+            previous = node
+        previous._next = self._root
+        self._root._prev = previous
+
     def erase_node(self, to_erase):
         if to_erase.graph is not self:
             raise RuntimeError("Attempting to remove a node from another graph")

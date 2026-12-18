@@ -106,6 +106,9 @@ def torch_key():
         "guards": compat / "compiler_guards.py",
         "metadata": compat / "compiler_metadata.py",
         "fx_pickler": compat / "fx/graph_pickling.py",
+        "fx_interpreter": compat / "fx/interpreter.py",
+        "fx_graph": compat / "fx/graph.py",
+        "inductor_patterns": compat / "inductor_patterns.py",
         "replay": runtime / "_runtime/graph_replay.py",
         "core": Path(jt.core.__file__),
     }

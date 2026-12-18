@@ -160,14 +160,26 @@ class FxGraphCache:
         shape_env = FxGraphCache._get_shape_env()
         if type(shape_env) is tuple and shape_env != tuple(tuple(arg.shape) for arg in example_inputs):
             return None, {"cache_state": "miss"}
-        if key != _key(metadata) or not (Path(cache_dir) / key).is_dir():
+        if not _valid_key(key):
+            raise ValueError("Invalid checked FX artifact key")
+        manifest = Path(cache_dir) / key / "manifest.json"
+        if not manifest.is_file():
+            return None, {"cache_state": "miss"}
+        stored = json.loads(manifest.read_bytes())["metadata"]
+        recipe = stored.get("recipe")
+        source_key = _key(metadata)
+        if key != source_key and (recipe is None or recipe.get("source") != source_key):
             return None, {"cache_state": "miss"}
         return load_checked_fx(cache_dir, key), {"cache_state": "hit"}
 
 
+def _valid_key(key):
+    return type(key) is str and re.fullmatch("[0-9a-f]{64}", key) is not None
+
+
 def load_checked_fx(cache_dir, key):
     """Load a compiled partition from the caller-owned cache without lowering or recompiling."""
-    if type(key) is not str or re.fullmatch("[0-9a-f]{64}", key) is None:
+    if not _valid_key(key):
         raise ValueError("Invalid checked FX artifact key")
     directory = Path(cache_dir).resolve() / key
     record = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
@@ -181,7 +193,7 @@ def load_checked_fx(cache_dir, key):
     return CheckedFxArtifact(directory, metadata)
 
 
-def _compile_metadata(graph, examples):
+def _compile_metadata(graph, examples, *, recipe=None):
     import torch
 
     runtime = _runtime_key()
@@ -195,14 +207,17 @@ def _compile_metadata(graph, examples):
         raise ValueError("Checked AOT arithmetic requires equal input shapes")
     if math.prod(shape) >= 2**63:
         raise ValueError("Checked AOT partition exceeds the native index range")
-    return {"format": _FORMAT, "runtime": runtime, "shape": shape, "program": program}
+    metadata = {"format": _FORMAT, "runtime": runtime, "shape": shape, "program": program}
+    if recipe is not None:
+        metadata["recipe"] = recipe
+    return metadata
 
 
-def compile_checked_fx(graph, examples, cache_dir):
+def compile_checked_fx(graph, examples, cache_dir, *, recipe=None):
     """Lower the bounded arithmetic partition and publish its executable files."""
     import jittor as jt
 
-    metadata = _compile_metadata(graph, examples)
+    metadata = _compile_metadata(graph, examples, recipe=recipe)
     key = _key(metadata)
     root = Path(cache_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
