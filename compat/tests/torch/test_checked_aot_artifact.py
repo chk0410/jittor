@@ -137,3 +137,25 @@ def test_checked_autograd_cache_key_scope_and_names():
         assert not config.enable_remote_autograd_cache
     assert not config.autograd_cache_normalize_inputs
     assert autograd_cache_key(graph, inputs, None)[0] == original
+
+
+def test_portable_config_filters_keys_without_hiding_unsafe_compile_choices(tmp_path, monkeypatch):
+    from torch._inductor import config
+    from torch._inductor.compile_fx import compile_fx
+
+    assert "fx_graph_cache" not in config.save_config_portable()
+    original = config._cache_config_ignore_prefix.copy()
+    with config.patch("_cache_config_ignore_prefix", ["max_autotune"]):
+        config_snapshot = config.save_config_portable(ignore_private_configs=False)
+        assert "max_autotune" not in config_snapshot
+        config_snapshot["_cache_config_ignore_prefix"].append("force_disable_caches")
+        assert config._cache_config_ignore_prefix == ["max_autotune"]
+        monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+        with pytest.raises(NotImplementedError, match="local, untuned"):
+            compile_fx(graph_for(), [torch.ones(2), torch.ones(2)],
+                       config_patches={"max_autotune": True})
+        assert not list(tmp_path.iterdir())
+    assert config._cache_config_ignore_prefix == original
+    with pytest.raises(TypeError, match="ignore prefixes"):
+        with config.patch("_cache_config_ignore_prefix", "max_autotune"):
+            pass

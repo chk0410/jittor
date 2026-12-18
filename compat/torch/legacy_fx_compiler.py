@@ -20,7 +20,7 @@ class ScopedCompilerConfig(ModuleType):
 
     def __init__(self, name, **defaults):
         super().__init__(name)
-        self._defaults = defaults
+        self._defaults = {name: self._copy(value) for name, value in defaults.items()}
         self._overrides = ContextVar(name, default={})
 
     def __getattr__(self, name):
@@ -31,15 +31,22 @@ class ScopedCompilerConfig(ModuleType):
     def __setattr__(self, name, value):
         if name in self.__dict__.get("_defaults", {}):
             self._validate({name: value})
-            self._defaults[name] = value
+            self._defaults[name] = self._copy(value)
         else:
             super().__setattr__(name, value)
+
+    @staticmethod
+    def _copy(value):
+        return value.copy() if isinstance(value, list) else value
 
     def _validate(self, changes):
         for name, value in changes.items():
             if name not in self._defaults:
                 raise NotImplementedError(f"Checked FX does not implement compiler option {name!r}")
-            if type(value) is not bool:
+            if name == "_cache_config_ignore_prefix":
+                if type(value) is not list or any(type(prefix) is not str or not prefix for prefix in value):
+                    raise TypeError("Compiler cache ignore prefixes must be a list of nonempty strings")
+            elif type(value) is not bool:
                 raise TypeError(f"Compiler option {name!r} requires a bool")
 
     @contextmanager
@@ -52,18 +59,35 @@ class ScopedCompilerConfig(ModuleType):
                 raise TypeError("Unexpected value without a compiler option name")
             changes = dict(arg1 or {}, **kwargs)
         self._validate(changes)
-        token = self._overrides.set({**self._overrides.get(), **changes})
+        values = {name: self._copy(value) for name, value in changes.items()}
+        token = self._overrides.set({**self._overrides.get(), **values})
         try:
             yield
         finally:
             self._overrides.reset(token)
 
-    def save_config_portable(self):
+    def settings(self):
         return {**self._defaults, **self._overrides.get()}
+
+    def save_config_portable(self, *, ignore_private_configs=True, readonly_values=False):
+        values = self.settings()
+        prefixes = tuple(values.get("_cache_config_ignore_prefix", []))
+        if ignore_private_configs:
+            prefixes += ("_",)
+        return {
+            name: value if readonly_values else self._copy(value)
+            for name, value in values.items() if not name.startswith(prefixes)
+        }
 
 
 def inductor_config():
-    return ScopedCompilerConfig("torch._inductor.config", **_LOCAL_INDUCTOR_POLICY)
+    return ScopedCompilerConfig(
+        "torch._inductor.config", **_LOCAL_INDUCTOR_POLICY,
+        _cache_config_ignore_prefix=[
+            "pre_grad_custom_pass", "post_grad_custom_post_pass",
+            "fx_graph_cache", "fx_graph_remote_cache",
+        ],
+    )
 
 
 def functorch_config():
@@ -111,7 +135,7 @@ class AOTAutogradCache:
 
         if config is not None or compiler_config_extra is not None:
             raise NotImplementedError("Checked FX supports forward-only AOT cache keys")
-        policy = torch._functorch.config.save_config_portable()
+        policy = torch._functorch.config.settings()
         normalized = policy.pop("autograd_cache_normalize_inputs")
         cls.check_policy(policy)
         artifact = _compile_metadata(graph, inputs)
@@ -160,9 +184,10 @@ def compile_fx(graph, example_inputs, *, inner_compile=None, config_patches=None
 
     config = torch._inductor.config
     autograd_cache = torch._functorch._aot_autograd.autograd_cache
-    autograd_cache.AOTAutogradCache.check_policy(torch._functorch.config.save_config_portable())
+    autograd_cache.AOTAutogradCache.check_policy(torch._functorch.config.settings())
     with config.patch(config_patches), TracingContext(example_inputs).activate():
-        policy = config.save_config_portable()
+        policy = config.settings()
+        policy.pop("_cache_config_ignore_prefix")
         if policy != _LOCAL_INDUCTOR_POLICY:
             raise NotImplementedError("Checked FX requires the local, untuned CPU executable cache")
         autograd_cache.autograd_cache_key(graph, example_inputs, None)
