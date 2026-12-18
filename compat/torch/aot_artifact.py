@@ -1,4 +1,4 @@
-"""Persist a checked CPU FX partition as a native executable artifact."""
+"""Persist a checked CPU or CUDA FX partition as a native executable artifact."""
 
 import ctypes
 import errno
@@ -22,16 +22,16 @@ _ENTRY = b"def call(inputs):\n    return execute(inputs)\n"
 _OPERATORS = {operator.add: "+", operator.sub: "-", operator.mul: "*", operator.truediv: "/"}
 
 
-def _tensor_shape(tensor, torch, *, examples=False):
+def _tensor_shape(tensor, torch, device_type, *, examples=False):
     from .compiler_metadata import _CompilerFakeTensor
 
     if type(tensor) is not torch.Tensor and not (examples and isinstance(tensor, _CompilerFakeTensor)):
-        raise TypeError("Checked AOT artifacts require CPU float32 tensors")
+        raise TypeError(f"Checked AOT artifacts require {device_type} float32 tensors")
     shape = tuple(tensor.shape)
-    if (tensor.device.type != "cpu" or tensor.dtype is not torch.float32 or tensor.requires_grad
+    if (tensor.device.type != device_type or tensor.dtype is not torch.float32 or tensor.requires_grad
             or not shape or any(type(dimension) is not int or dimension <= 0 for dimension in shape)
             or not tensor.is_contiguous() or tensor.storage_offset() != 0):
-        raise ValueError("Checked AOT artifacts require nonempty contiguous CPU float32 tensors without gradients")
+        raise ValueError(f"Checked AOT artifacts require nonempty contiguous {device_type} float32 tensors without gradients")
     return shape
 
 
@@ -75,11 +75,16 @@ def _source(program, count):
     return "\n".join(lines) + "\n"
 
 
-def _runtime_key():
-    target = CacheBase.get_system()
-    if target["device"]["type"] != "cpu" or target["version"]["os"] != "Linux":
-        raise NotImplementedError("Checked AOT artifacts currently compile for a Linux CPU")
-    return [target["hash"], torch_key().hex(), _file_sha256(Path(__file__))]
+def _runtime_identity(target):
+    device_type = target["device"]["type"]
+    if device_type not in ("cpu", "cuda") or target["version"]["os"] != "Linux":
+        raise NotImplementedError("Checked AOT artifacts compile for Linux CPU and CUDA")
+    runtime = [target["hash"], torch_key().hex(), _file_sha256(Path(__file__))]
+    if device_type == "cuda":
+        from .cuda_fx_artifact import compiler_version
+
+        runtime.append(compiler_version())
+    return runtime
 
 
 def _key(metadata):
@@ -87,18 +92,20 @@ def _key(metadata):
 
 
 class CheckedFxArtifact:
-    """A checked boxed callable backed by an already loaded native library."""
+    """A checked boxed callable backed by an executable CPU or CUDA artifact."""
 
-    def __init__(self, directory, metadata):
+    def __init__(self, directory, metadata, cuda_execute=None):
         import torch
 
         shape = tuple(metadata["shape"])
         arity, _, _, returns_tuple = metadata["program"]
-        library = ctypes.CDLL(str(directory / "kernel.so"))
-        execute_native = library.execute
-        pointer_array = ctypes.c_void_p * arity
-        execute_native.argtypes = [pointer_array, ctypes.c_void_p]
-        execute_native.restype = None
+        device_type = "cpu" if cuda_execute is None else "cuda"
+        if cuda_execute is None:
+            library = ctypes.CDLL(str(directory / "kernel.so"))
+            execute_native = library.execute
+            pointer_array = ctypes.c_void_p * arity
+            execute_native.argtypes = [pointer_array, ctypes.c_void_p]
+            execute_native.restype = None
 
         def execute(inputs):
             import jittor as jt
@@ -106,13 +113,18 @@ class CheckedFxArtifact:
 
             if type(inputs) is not list or len(inputs) != arity:
                 raise ValueError("Checked AOT artifacts expect a boxed list of the recorded arity")
-            if any(_tensor_shape(tensor, torch) != shape for tensor in inputs):
+            if any(_tensor_shape(tensor, torch, device_type) != shape for tensor in inputs):
                 raise ValueError("Checked AOT artifact input shape differs from the recorded shape")
             if torch_autocast_active() or jt.flags.amp_reg:
                 raise RuntimeError("Checked AOT artifacts do not support autocast")
-            output = torch.empty(shape, dtype=torch.float32, device="cpu")
-            addresses = pointer_array(*(tensor.data_ptr() for tensor in inputs))
-            execute_native(addresses, output.data_ptr())
+            if any(tensor.device != inputs[0].device for tensor in inputs):
+                raise ValueError("Checked AOT artifact inputs must share a device")
+            output = torch.empty(shape, dtype=torch.float32, device=inputs[0].device)
+            if cuda_execute is None:
+                addresses = pointer_array(*(tensor.data_ptr() for tensor in inputs))
+                execute_native(addresses, output.data_ptr())
+            else:
+                cuda_execute(output, inputs)
             return (output,)
 
         entry = directory / "wrapper.py"
@@ -184,30 +196,48 @@ def load_checked_fx(cache_dir, key):
     directory = Path(cache_dir).resolve() / key
     record = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     metadata = record["metadata"]
+    target = CacheBase.get_system()
     if (metadata["format"] != _FORMAT or _key(metadata) != key
-            or metadata["runtime"] != _runtime_key()):
+            or metadata["runtime"] != _runtime_identity(target)):
         raise ValueError("Checked FX artifact identity does not match this process")
+    cuda = target["device"]["type"] == "cuda"
+    payload = "kernel.cubin" if cuda else "kernel.so"
     if (directory.joinpath("wrapper.py").read_bytes() != _ENTRY
-            or _file_sha256(directory / "kernel.so") != record["kernel_sha256"]):
+            or _file_sha256(directory / payload) != record["kernel_sha256"]):
         raise ValueError("Checked FX artifact files differ from their recorded contents")
+    if cuda:
+        from .cuda_fx_artifact import load_kernel
+
+        execute = load_kernel(directory, metadata["program"], metadata["sm"], record["launch"])
+        return CheckedFxArtifact(directory, metadata, cuda_execute=execute)
     return CheckedFxArtifact(directory, metadata)
 
 
 def _compile_metadata(graph, examples, *, recipe=None):
     import torch
 
-    runtime = _runtime_key()
+    target = CacheBase.get_system()
+    device = target["device"]
+    runtime = _runtime_identity(target)
     program = _program(graph, torch)
     arity, _, _, _ = program
     if arity == 0 or len(examples) != arity:
         raise ValueError("FX inputs do not match the partition signature")
-    shapes = [_tensor_shape(value, torch, examples=True) for value in examples]
+    device_type = device["type"]
+    shapes = [_tensor_shape(value, torch, device_type, examples=True) for value in examples]
     shape = shapes[0]
     if any(other != shape for other in shapes):
         raise ValueError("Checked AOT arithmetic requires equal input shapes")
     if math.prod(shape) >= 2**63:
         raise ValueError("Checked AOT partition exceeds the native index range")
     metadata = {"format": _FORMAT, "runtime": runtime, "shape": shape, "program": program}
+    if device_type == "cuda":
+        if math.prod(shape) > 2**31 - 128:
+            raise ValueError("Checked CUDA FX partition exceeds the device index range")
+        if any(value.device != examples[0].device for value in examples):
+            raise ValueError("Checked CUDA FX examples must share a device")
+        major, minor = device["capability"]
+        metadata["sm"] = major * 10 + minor
     if recipe is not None:
         metadata["recipe"] = recipe
     return metadata
@@ -226,19 +256,26 @@ def compile_checked_fx(graph, examples, cache_dir, *, recipe=None):
         return load_checked_fx(root, key)
     with tempfile.TemporaryDirectory(prefix=".checked-fx-", dir=root) as temporary:
         staging = Path(temporary)
-        source = staging / "kernel.cc"
-        source.write_text(_source(metadata["program"], math.prod(metadata["shape"])), encoding="utf-8")
-        library = staging / "kernel.so"
-        try:
-            subprocess.run(
-                [jt.compiler.build_config.cc_path, "-std=c++11", "-O2", "-fno-fast-math",
-                 "-ffp-contract=off", "-fPIC", "-shared", str(source), "-o", str(library)],
-                check=True, capture_output=True, text=True,
-            )
-        except subprocess.CalledProcessError as error:
-            raise RuntimeError(f"Native checked FX compilation failed: {error.stderr}") from error
+        record = {"metadata": metadata}
+        if "sm" in metadata:
+            from .cuda_fx_artifact import compile_kernel
+
+            record["launch"] = compile_kernel(staging, metadata["program"], metadata["sm"])
+            library = staging / "kernel.cubin"
+        else:
+            source = staging / "kernel.cc"
+            source.write_text(_source(metadata["program"], math.prod(metadata["shape"])), encoding="utf-8")
+            library = staging / "kernel.so"
+            try:
+                subprocess.run(
+                    [jt.compiler.build_config.cc_path, "-std=c++11", "-O2", "-fno-fast-math",
+                     "-ffp-contract=off", "-fPIC", "-shared", str(source), "-o", str(library)],
+                    check=True, capture_output=True, text=True,
+                )
+            except subprocess.CalledProcessError as error:
+                raise RuntimeError(f"Native checked FX compilation failed: {error.stderr}") from error
         staging.joinpath("wrapper.py").write_bytes(_ENTRY)
-        record = {"metadata": metadata, "kernel_sha256": _file_sha256(library)}
+        record["kernel_sha256"] = _file_sha256(library)
         staging.joinpath("manifest.json").write_bytes(_canonical_bytes(record))
         # The trust boundary is the owner's compilation cache. Publish the whole
         # entry at once, and reuse a validated winner if another process raced.

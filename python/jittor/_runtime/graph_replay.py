@@ -143,6 +143,11 @@ _capture_state = threading.local()
 _module_regions = ContextVar("module regions", default=None)
 
 
+def graph_output_alias(output):
+    """Borrow graph-pool output storage while its recording remains alive."""
+    return _core.graph_output_alias(output)
+
+
 def graph_replay_barrier(reason):
     """Refuse replay capture containing an opaque operation or foreign write."""
     for reasons in getattr(_capture_state, "stack", ()):

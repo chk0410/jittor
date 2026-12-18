@@ -288,3 +288,22 @@ def test_declared_num_warps_and_num_stages_params_are_bound_not_consumed(bind_la
     assert signature == {"dst": "*fp32", "num_warps": "constexpr", "num_stages": "constexpr"}
     assert constants == {"num_warps": 8, "num_stages": 5}
     assert options == {}
+
+
+def test_ttir_allows_exact_register_division_and_rejects_unknown_assembly():
+    from jittor.compat.triton import backend
+
+    ttir = """
+    module {
+      tt.func public @test(%out: !tt.ptr<f32>, %lhs: !tt.ptr<f32>, %rhs: !tt.ptr<f32>) {
+        %a = tt.load %lhs : !tt.ptr<f32>
+        %b = tt.load %rhs : !tt.ptr<f32>
+        %r = tt.elementwise_inline_asm "div.rn.f32 $0, $1, $2;" {constraints = "=f,f,f", packed_element = 1 : i32, pure = true} %a, %b : f32, f32 -> f32
+        tt.store %out, %r : !tt.ptr<f32>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir, 3) == frozenset({0})
+    assert backend._analyze_ttir_written_params(ttir.replace("div.rn.f32", "st.global.f32"), 3) is None
+    assert backend._analyze_ttir_written_params(ttir.replace("pure = true", "pure = false"), 3) is None

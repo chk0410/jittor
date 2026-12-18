@@ -10,6 +10,8 @@ struct Allocation;
 // ordinary allocator. Published inputs/outputs must be allocated outside it.
 EXTERN_LIB Allocator* graph_pool_allocator(Device device);
 EXTERN_LIB bool is_graph_pool_allocator(const Allocator* allocator);
+// True only while the owning host thread is allocating through a graph pool.
+EXTERN_LIB bool graph_pool_allocating_storage();
 void graph_pool_capture_complete(int64 graph, vector<Allocation>& held);
 void graph_pool_release_graph(int64 graph);
 int64 graph_pool_enter_launch(int64 graph);

@@ -152,10 +152,10 @@ static const BackendOps* graph_backend() {
 
 bool backend_graph_supported() { return graph_backend() != nullptr; }
 
-bool backend_graph_capture_begin() {
+bool backend_graph_capture_begin(GraphCaptureMode mode) {
     const auto* ops = graph_backend();
     if (!ops) return false;
-    return ops->graph_capture_begin(ops->current_device());
+    return ops->graph_capture_begin(ops->current_device(), mode);
 }
 
 void* backend_graph_capture_end() {

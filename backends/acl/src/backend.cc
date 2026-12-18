@@ -365,7 +365,7 @@ void graph_gone() {
     acl_foreach_coefficients_release_retired();
 }
 
-bool graph_capture_begin(int device) {
+bool graph_capture_begin(int device, GraphCaptureMode) {
     bool started = false;
     on_device(device, [&] {
         auto stream = static_cast<aclrtStream>(compute_stream(device));

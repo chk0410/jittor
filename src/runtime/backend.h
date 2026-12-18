@@ -8,6 +8,8 @@ struct Allocator;
 struct Var;
 struct Op;
 
+enum class GraphCaptureMode { BackendDefault, Global, ThreadLocal, Relaxed };
+
 enum class BackendId : uint32 { Cpu = 0, Cuda = 1, Acl = 2, Rocm = 3, Corex = 4 };
 
 struct Device {
@@ -140,7 +142,7 @@ struct BackendOps {
     // host time each, and a graph of two hundred of them launches in one.
     // A backend that leaves these null simply cannot capture, and the caller
     // falls back to launching normally.
-    bool (*graph_capture_begin)(int) = nullptr;
+    bool (*graph_capture_begin)(int, GraphCaptureMode) = nullptr;
     void* (*graph_capture_end)(int) = nullptr;
     void (*graph_launch)(void*, int) = nullptr;
     void (*graph_release)(void*, int) = nullptr;
@@ -206,7 +208,7 @@ bool backend_deterministic_algorithms_enabled();
 // answers before anything is recorded; the rest return false/nullptr when the
 // backend cannot capture, so the caller never has to know which one it is.
 EXTERN_LIB bool backend_graph_supported();
-EXTERN_LIB bool backend_graph_capture_begin();
+EXTERN_LIB bool backend_graph_capture_begin(GraphCaptureMode mode);
 EXTERN_LIB void* backend_graph_capture_end();
 EXTERN_LIB void backend_graph_launch(void* graph);
 EXTERN_LIB void backend_graph_release(void* graph);

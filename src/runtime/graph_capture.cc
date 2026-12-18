@@ -509,9 +509,10 @@ static void join_async_batch() {
     backend_compute_stream_acquire();
 }
 
-bool graph_capture_begin() {
+static bool graph_capture_begin_impl(GraphCaptureMode mode) {
+    USER_CHECK(!graph_capture_recording) << "A graph capture is already active";
     join_async_batch();
-    if (!backend_graph_capture_begin()) return false;
+    if (!backend_graph_capture_begin(mode)) return false;
     begin_capture_hold();
     graph_capture_recording = true;
     graph_capture_saw_host_work = false;
@@ -521,6 +522,18 @@ bool graph_capture_begin() {
     graph_capture_refusal_reason.clear();
     graph_capture_refusal_retryable = false;
     return true;
+}
+
+bool graph_capture_begin() {
+    return graph_capture_begin_impl(GraphCaptureMode::BackendDefault);
+}
+
+bool graph_capture_begin_mode(const string& mode) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "CUDA graph capture requires a CUDA device";
+    if (mode == "global") return graph_capture_begin_impl(GraphCaptureMode::Global);
+    if (mode == "thread_local") return graph_capture_begin_impl(GraphCaptureMode::ThreadLocal);
+    USER_CHECK(mode == "relaxed") << "Unknown CUDA graph capture mode: " << mode;
+    return graph_capture_begin_impl(GraphCaptureMode::Relaxed);
 }
 
 bool graph_capture_begin_host_prefix(const vector<VarHolder*>& roots, bool dynamic) {

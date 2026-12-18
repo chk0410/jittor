@@ -827,6 +827,8 @@
   "get_device_properties",
   "get_rng_state",
   "get_rng_state_all",
+  "graph",
+  "graph_pool_handle",
   "initial_seed",
   "ipc_collect",
   "is_available",

@@ -112,7 +112,7 @@ def compile(model=None, *args, **kwargs):
     An explicit ``backend="jittor", fullgraph=True`` compiles a static subset
     of CPU float32 arithmetic and refuses unsupported graphs or inputs. A
     callable backend can compile a static, checked arithmetic graph over
-    contiguous CPU float32 inference tensors. Its guard_filter_fn option
+    contiguous CPU or CUDA float32 inference tensors. Its guard_filter_fn option
     selects actual frontend checks while each artifact retains its shape ABI.
     """
     backend = kwargs.get("backend")
@@ -1339,7 +1339,7 @@ def install(ctx):
     _custom_graph_pass.CustomGraphPassType = _typing.Union[
         CustomGraphPass, _typing.Callable, type(None)]
     _inductor.custom_graph_pass = _custom_graph_pass
-    # Compiler configuration is scoped and checked for the CPU executable
+    # Compiler configuration is scoped and checked for the checked executable
     # cache. The legacy capability/partition attributes below are still read
     # by callers deciding how to construct a graph.
     from .. import legacy_fx_compiler
@@ -1402,7 +1402,7 @@ def install(ctx):
     _codecache.torch_key = torch_key
     register_fidelity(
         "torch._inductor.codecache.FxGraphCache._lookup_graph", FxGraphCache._lookup_graph,
-        Fidelity.APPROXIMATE, "Loads a verified executable for a known static CPU FX partition.")
+        Fidelity.APPROXIMATE, "Loads a verified executable for a known static FX partition.")
     _inductor.codecache = _codecache
     _modules[_codecache.__name__] = _codecache
     for name, function in (("CacheBase.get_system", CacheBase.get_system), ("torch_key", torch_key)):
@@ -1424,7 +1424,7 @@ def install(ctx):
     _modules[_pattern_matcher.__name__] = _pattern_matcher
     register_fidelity(
         "torch._inductor.compile_fx.compile_fx", _compile_fx.compile_fx,
-        Fidelity.APPROXIMATE, "Compiles checked static CPU FX arithmetic to a local executable.")
+        Fidelity.APPROXIMATE, "Compiles checked static FX arithmetic to a local executable.")
     _inductor_runtime = _types2.ModuleType("torch._inductor.runtime")
     _inductor_runtime.__path__ = []
     _triton_heuristics = _types2.ModuleType(_inductor_runtime.__name__ + ".triton_heuristics")
@@ -1887,7 +1887,7 @@ def install(ctx):
     _autograd_cache.autograd_cache_key = legacy_fx_compiler.autograd_cache_key
     register_fidelity(
         _autograd_cache.__name__ + ".autograd_cache_key", _autograd_cache.autograd_cache_key,
-        Fidelity.APPROXIMATE, "Builds a verified key for a forward-only static CPU FX partition.")
+        Fidelity.APPROXIMATE, "Builds a verified key for a forward-only static FX partition.")
     _aot_autograd.autograd_cache = _autograd_cache
     _functorch_pkg._aot_autograd = _aot_autograd
     for _aot_module in (_functorch_pkg.config, _aot_autograd, _autograd_cache):

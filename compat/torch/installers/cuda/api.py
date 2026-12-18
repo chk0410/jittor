@@ -21,6 +21,7 @@ from ...types import (
     device, dtype, _cuda_index_of, _device_is_cpu,
 )
 from ....diagnostics import EXPECTED, swallowed
+from .graph import CUDAGraph, graph, graph_pool_handle
 
 _cuda_props_cache = {}
 
@@ -418,10 +419,6 @@ class CudaRuntimeState:
 
 def _identity(value):
     return value
-
-
-class CUDAGraph:
-    """Annotation placeholder; graph capture and replay are unsupported."""
 
 
 # torch.OutOfMemoryError is jittor's own error for a refused device

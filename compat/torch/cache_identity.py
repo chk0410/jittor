@@ -102,6 +102,8 @@ def torch_key():
         "compiler": compat / "installers/compiler.py",
         "legacy_fx_compiler": compat / "legacy_fx_compiler.py",
         "aot_artifact": compat / "aot_artifact.py",
+        "cuda_fx_artifact": compat / "cuda_fx_artifact.py",
+        "persistent_launcher": compat.parent / "triton/persistent_launcher.py",
         "frontend": compat / "strict_fullgraph.py",
         "guards": compat / "compiler_guards.py",
         "metadata": compat / "compiler_metadata.py",

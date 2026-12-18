@@ -50,6 +50,12 @@ void graph_pool_scope_end(int64 token);
 // @pyjt(graph_capture_begin)
 bool graph_capture_begin();
 
+// @pyjt(_graph_capture_begin_mode)
+bool graph_capture_begin_mode(const string& mode);
+
+// @pyjt(graph_output_alias)
+VarHolder* graph_output_alias(VarHolder* output);
+
 /** Retained bytes for an admissible CPU/H2D or dynamic-index prefix, or -1.
  * The prefix is executed on every launch. This is not constant folding.
  */

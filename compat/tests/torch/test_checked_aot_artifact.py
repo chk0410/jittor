@@ -210,3 +210,30 @@ def test_passes_execute_and_cache_rebinds_to_the_unmodified_source(tmp_path, mon
     assert FxGraphCache._lookup_graph(key, inputs, True, None, wrong) == (None, {"cache_state": "miss"})
     with pytest.raises(NotImplementedError, match="local, untuned"):
         compile_fx(source, inputs, config_patches={"enable_auto_functionalized_v2": True})
+
+
+def test_combo_kernel_defaults_keep_single_kernel_and_record_cache_policy(tmp_path, monkeypatch):
+    import json
+
+    from torch._inductor.compile_fx import compile_fx, compile_fx_inner
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    inputs = [torch.tensor([2.0, -5.0]), torch.tensor([1.0, 2.0])]
+    graph = graph_for(tuple_result=False)
+    seen = []
+
+    def inner(graph, samples):
+        artifact = compile_fx_inner(graph, samples)
+        seen.append(artifact._fx_graph_cache_key)
+        return artifact
+
+    opts = {"combo_kernels": True, "benchmark_combo_kernel": True}
+    result = compile_fx(graph, inputs, inner_compile=inner, config_patches=opts)
+    torch.testing.assert_close(result(*inputs), torch.tensor([-3.0, 3.0]))
+    entry = json.loads((tmp_path / seen[0] / "manifest.json").read_bytes())
+    recipe = entry["metadata"]["recipe"]
+    assert {name: recipe[name] for name in opts} == opts
+    assert compile_fx(graph, inputs, inner_compile=inner)(*inputs).tolist() == [-3.0, 3.0]
+    assert seen[1] != seen[0]
+    with pytest.raises(TypeError, match="combo_kernels"):
+        compile_fx(graph, inputs, config_patches={"combo_kernels": 1})

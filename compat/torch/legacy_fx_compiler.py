@@ -1,4 +1,4 @@
-"""Local, forward-only compiler entry points for a checked CPU FX graph."""
+"""Local, forward-only compiler entry points for a checked CPU or CUDA FX graph."""
 
 import copy
 import os
@@ -18,6 +18,7 @@ _LOCAL_INDUCTOR_POLICY = dict(
     **{"cpp.dynamic_threads": True},
 )
 _GRAPH_PASSES = ("pre_grad_custom_pass", "post_grad_custom_post_pass")
+_COMBO_KERNEL_OPTIONS = ("combo_kernels", "benchmark_combo_kernel")
 
 
 class ScopedCompilerConfig(ModuleType):
@@ -91,6 +92,7 @@ class ScopedCompilerConfig(ModuleType):
 def inductor_config():
     return ScopedCompilerConfig(
         "torch._inductor.config", **_LOCAL_INDUCTOR_POLICY, dce=False,
+        combo_kernels=False, benchmark_combo_kernel=False,
         pre_grad_custom_pass=None, post_grad_custom_post_pass=None,
         _cache_config_ignore_prefix=[
             "pre_grad_custom_pass", "post_grad_custom_post_pass",
@@ -172,7 +174,7 @@ class AOTAutogradCache:
         names = [] if normalized else [node.target for node in graph.graph.nodes if node.op == "placeholder"]
         key = _key({"artifact": artifact, "inputs": names,
                     "policy": torch._inductor.config.save_config_portable()})
-        return key, [f"Checked CPU FX: {key}"]
+        return key, [f"Checked FX: {key}"]
 
     @staticmethod
     def check_policy(policy):
@@ -215,8 +217,8 @@ def compile_fx_inner(graph, example_inputs):
     return artifact
 
 
-def _apply_graph_passes(graph, inputs, callbacks, dce):
-    if not any(callbacks.values()) and not dce:
+def _apply_graph_passes(graph, inputs, callbacks, dce, combo_options):
+    if not any(callbacks.values()) and not dce and not any(combo_options.values()):
         return graph, None
     source = _compile_metadata(graph, inputs)
     lowered = copy.deepcopy(graph)
@@ -244,7 +246,12 @@ def _apply_graph_passes(graph, inputs, callbacks, dce):
     target_args = tuple(node.target for node in lowered.graph.placeholder_nodes())
     if source_args != target_args or target["program"][3] != source["program"][3]:
         raise NotImplementedError("Checked FX passes changed the partition's call signature")
-    return lowered, {"source": _key(source), "passes": identities, "dce": dce}
+    recipe = {"source": _key(source), "passes": identities, "dce": dce}
+    if any(combo_options.values()):
+        # This validated arithmetic partition emits one device kernel, so
+        # there are no pairs of kernels to group or benchmark.
+        recipe.update(combo_options)
+    return lowered, recipe
 
 
 def compile_fx(graph, example_inputs, *, inner_compile=None, config_patches=None):
@@ -261,12 +268,13 @@ def compile_fx(graph, example_inputs, *, inner_compile=None, config_patches=None
             if graph_pass is not None and not name.startswith(tuple(ignored)):
                 raise NotImplementedError("Custom graph pass identity must be recorded separately")
         dce = policy.pop("dce")
+        combo_options = {name: policy.pop(name) for name in _COMBO_KERNEL_OPTIONS}
         # This compiler emits a single untuned arithmetic loop. The boxed
         # entry validates its ABI independently of optional native assert code.
         # Mutable or otherwise unsupported graphs fail before executing passes.
         if policy != _LOCAL_INDUCTOR_POLICY:
-            raise NotImplementedError("Checked FX requires the local, untuned CPU executable cache")
-        lowered, recipe = _apply_graph_passes(graph, example_inputs, callbacks, dce)
+            raise NotImplementedError("Checked FX requires the local, untuned executable cache")
+        lowered, recipe = _apply_graph_passes(graph, example_inputs, callbacks, dce, combo_options)
         with TracingContext(example_inputs, recipe=recipe, lowered=lowered).activate():
             autograd_cache.autograd_cache_key(lowered, example_inputs, None)
             torch._inductor.codecache.FxGraphCache._check_can_cache(lowered, example_inputs)

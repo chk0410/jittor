@@ -7,12 +7,22 @@
 #include "runtime/backend_streams.h"
 #include "runtime/device.h"
 #include "mem/allocator/sfrl_allocator.h"
+#include "mem/allocator/foreign_allocator.h"
+#include <algorithm>
 #include <thread>
 #include <unordered_map>
 
 namespace jittor {
 DECLARE_FLAG(int, use_cuda_managed_allocator);
 namespace {
+thread_local bool allocating_graph_pool_storage = false;
+
+struct PoolAllocationScope {
+    const bool previous = allocating_graph_pool_storage;
+    PoolAllocationScope() { allocating_graph_pool_storage = graph_capture_active(); }
+    ~PoolAllocationScope() { allocating_graph_pool_storage = previous; }
+};
+
 struct PoolAllocator final : SFRLAllocator {
     // True once the pool has been retired (no live handles, graphs, or scopes).
     // Decoupled from `retain_free_segments` so pre-capture warmup replays
@@ -24,6 +34,10 @@ struct PoolAllocator final : SFRLAllocator {
         // pool owner is gone. Use the allocator's lock for these counters.
         std::lock_guard<std::recursive_mutex> lock(mutex);
         return {used_memory, used_memory + unused_memory};
+    }
+    void* alloc(size_t size, size_t& allocation) override {
+        PoolAllocationScope scope;
+        return SFRLAllocator::alloc(size, allocation);
     }
     void free(void* ptr, size_t size, const size_t& allocation) override {
         SFRLAllocator::free(ptr, size, allocation);
@@ -63,6 +77,20 @@ Pools& pools() { static auto* value = new Pools; return *value; }
 thread_local vector<unique_ptr<PoolScope>> scopes;
 
 GraphPool* current_pool() { return scopes.empty() ? nullptr : scopes.back()->pool; }
+
+struct GraphOutputAllocator final : ForeignAllocator {
+    explicit GraphOutputAllocator(int index) : ForeignAllocator(index) {}
+    const char* name() const override { return "graph_output_alias"; }
+};
+
+GraphOutputAllocator& graph_output_allocator(int device) {
+    // The alias allocator has process lifetime, like the ordinary foreign
+    // allocators. It never owns or releases a CUDA pool segment.
+    static auto* entries = new std::unordered_map<int, unique_ptr<GraphOutputAllocator>>();
+    auto& allocator = (*entries)[device];
+    if (!allocator) allocator = std::make_unique<GraphOutputAllocator>(device);
+    return *allocator;
+}
 
 void retire(GraphPool* pool) {
     if (pool->handles || pool->graphs || pool->scopes) return;
@@ -189,6 +217,8 @@ void graph_pool_scope_end(int64 token) {
     retire(pool);
 }
 
+bool graph_pool_allocating_storage() { return allocating_graph_pool_storage; }
+
 Allocator* graph_pool_allocator(Device device) {
     if (scopes.empty() || !scopes.back()->allocate) return nullptr;
     auto* pool = current_pool();
@@ -226,6 +256,45 @@ int64 graph_pool_enter_launch(int64 graph) {
     return graph_pool_scope_begin(found->second->id, false);
 }
 void graph_pool_leave_launch(int64 token) { if (token) graph_pool_scope_end(token); }
+
+VarHolder* graph_output_alias(VarHolder* output) {
+    ExecutorEntryScope entry;
+    Var* value = output->var;
+    if (dynamic_cast<GraphOutputAllocator*>(value->allocator))
+        return new VarHolder(VarPtr(value));
+
+    USER_CHECK(graph_capture_active() || is_graph_pool_allocator(value->allocator))
+        << "CUDA graph output alias requires storage from a live graph pool";
+    // Submit pending work to the recording without reading device bytes or
+    // synchronizing. The pool owner, not the returned tensor, owns this span.
+    sync({output}, false, false);
+    value = output->var;
+    auto found = std::find_if(pools().objects.begin(), pools().objects.end(), [&](const auto& candidate) {
+        return &candidate->allocator == value->allocator;
+    });
+    USER_CHECK(found != pools().objects.end() && value->mem_ptr
+        && (*found)->device.backend == BackendId::Cuda
+        && ((*found)->graphs || (graph_capture_active() && current_pool() == found->get())))
+        << "CUDA graph output alias requires storage from a live graph pool";
+
+    VarPtr alias(value->shape, value->dtype());
+    alias->finish_pending_liveness();
+    if (value->storage_strides.size() != 0)
+        alias->set_storage_strides(value->storage_strides);
+    const auto bytes = alias->storage_span_bytes();
+    Allocation borrowed;
+    make_foreign_allocation(borrowed, value->mem_ptr, bytes, [] {},
+        &graph_output_allocator((*found)->device.index));
+    alias->mem_ptr = borrowed.ptr;
+    alias->allocator = borrowed.allocator;
+    alias->allocation = borrowed.allocation;
+    borrowed.ptr = nullptr;
+    alias->storage_capacity_bytes = bytes;
+    alias->placement = TensorPlacement((*found)->device);
+    alias->device_id = (*found)->device.index;
+    alias->set_flag(VarFlags::_stop_fuse);
+    return new VarHolder(std::move(alias));
+}
 
 bool is_graph_pool_allocator(const Allocator* allocator) {
     return dynamic_cast<const PoolAllocator*>(allocator) != nullptr;

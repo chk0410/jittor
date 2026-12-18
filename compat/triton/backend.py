@@ -1337,7 +1337,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
     """Compile (cached) and return a dict with cubin/name/launch metadata.
 
     ``options`` is an optional dict of launch options forwarded to triton
-    (currently ``num_warps`` / ``num_stages``); ``None``/empty lets triton pick
+    (including ``num_warps``, ``num_stages``, and ``enable_fp_fusion``); ``None``/empty lets triton pick
     its defaults.
 
     ``device`` is the device the kernel will be launched on. A cubin is built
@@ -1548,8 +1548,17 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
 
     if not ttir or not isinstance(ttir, str):
         return None
-    if "tt.int_to_ptr" in ttir or "tt.call " in ttir or "llvm.inline_asm" in ttir or "tt.elementwise_inline_asm" in ttir:
+    if "tt.int_to_ptr" in ttir or "tt.call " in ttir or "llvm.inline_asm" in ttir:
         return None
+    if "tt.elementwise_inline_asm" in ttir:
+        asm = re.findall(r'tt\.elementwise_inline_asm\s+"([^"]*)"\s*\{([^{}]*)\}', ttir)
+        # This exact scalar PTX instruction only writes its result register.
+        # Unknown assembly may access memory and must remain unclassified.
+        if len(asm) != ttir.count("tt.elementwise_inline_asm") or any(
+                code != "div.rn.f32 $0, $1, $2;" or 'constraints = "=f,f,f"' not in attrs
+                or "packed_element = 1 : i32" not in attrs or "pure = true" not in attrs
+                for code, attrs in asm):
+            return None
 
     m_hdr = re.search(r"tt\.func\s+public\s+@[^\s(]+\s*\(", ttir)
     if not m_hdr:
@@ -1939,7 +1948,7 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         if nctas is not None and int(nctas) != 1:
             raise JittorTritonError("num_ctas != 1 is not supported (got %r)" % (nctas,))
     options = {}
-    for m in ("num_warps", "num_stages"):
+    for m in ("num_warps", "num_stages", "enable_fp_fusion"):
         if m in kw and m not in python_signature.parameters:
             options[m] = kw.pop(m)
     if "maxnreg" in kw and "maxnreg" not in python_signature.parameters:
@@ -2278,7 +2287,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         if _nctas is not None and int(_nctas) != 1:
             raise JittorTritonError("num_ctas != 1 is not supported (got %r)" % (_nctas,))
     options = {}
-    for m in ("num_warps", "num_stages"):
+    for m in ("num_warps", "num_stages", "enable_fp_fusion"):
         if m in kwargs and m not in python_signature.parameters:
             options[m] = kwargs.pop(m)
     if "maxnreg" in kwargs and "maxnreg" not in python_signature.parameters:

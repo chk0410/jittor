@@ -31,9 +31,12 @@ def _configuration(signature, constants, options):
         raise ValueError("Persistent Triton constants must match the constexpr arguments")
     if any(type(value) is not int for value in constants.values()):
         raise NotImplementedError("Persistent Triton constants must be integers")
-    if any(name not in ("num_warps", "num_stages") or type(value) is not int or value <= 0
-           for name, value in options.items()):
-        raise NotImplementedError("Unsupported persistent Triton compiler options")
+    for name, value in options.items():
+        if name == "enable_fp_fusion" and type(value) is bool:
+            continue
+        if name in ("num_warps", "num_stages") and type(value) is int and value > 0:
+            continue
+        raise NotImplementedError(f"Unsupported persistent Triton compiler option {name!r}")
     return tuple(signature.items()), tuple(sorted(constants.items())), tuple(sorted(options.items()))
 
 
@@ -107,6 +110,8 @@ class CachingAutotuner:
         return {**dict(self.launch), "cubin": self.cubin}
 
     def run(self, jitfn, *args, grid, **kwargs):
+        import jittor as jt
+
         if _key(jitfn) != self.source_key:
             raise ValueError("Persistent Triton source differs from the compiled kernel")
         if backend.current_batch() is not None:
@@ -114,6 +119,10 @@ class CachingAutotuner:
         kwargs = dict(self.options, **kwargs)
         token = backend._persistent_compilation.set((jitfn, self))
         try:
+            if jt.core.graph_capture_active():
+                if not backend._try_graph_node_launch(jitfn, args, kwargs, grid):
+                    raise backend.JittorTritonError("This persistent Triton kernel cannot be recorded in the CUDA graph")
+                return None
             return backend.run(jitfn, args, kwargs, grid)
         finally:
             backend._persistent_compilation.reset(token)

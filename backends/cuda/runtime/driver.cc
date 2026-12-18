@@ -1,7 +1,9 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
+#include "runtime/cuda_streams.h"
 #include "runtime/graph_capture.h"
+#include "runtime/graph_pool.h"
 #include "ops/composite/index_bounds.h"
 #include <cuda_runtime.h>
 #include "helper_cuda.h"
@@ -248,13 +250,28 @@ static int64 process_device_memory(int device) {
     return -1;
 }
 
+// CUDA forbids cudaMalloc while a global/thread-local capture is active.
+// A graph pool itself must be able to grow; its segments remain owned and
+// pinned by the graph. Exchange the interaction mode only for that native
+// allocation and restore it before any other work or error handling.
+cudaError_t allocate_device_storage(void** ptr, size_t size, bool managed) {
+    const bool scoped = graph_pool_allocating_storage();
+    auto mode = cudaStreamCaptureModeRelaxed;
+    if (scoped)
+        checkCudaErrors(cudaThreadExchangeStreamCaptureMode(&mode));
+    const auto status = managed ? cudaMallocManaged(ptr, size) : cudaMalloc(ptr, size);
+    if (scoped)
+        checkCudaErrors(cudaThreadExchangeStreamCaptureMode(&mode));
+    return status;
+}
+
 void* raw_allocate(int device, BackendMemoryKind kind, size_t size) {
     if (!size) return nullptr;
     return on_device(device, [&]() -> void* {
         void* ptr = nullptr;
         if (kind == BackendMemoryKind::Pinned || kind == BackendMemoryKind::Managed) {
             bool pinned = kind == BackendMemoryKind::Pinned;
-            auto error = pinned ? cudaMallocHost(&ptr, size) : cudaMallocManaged(&ptr, size);
+            auto error = pinned ? cudaMallocHost(&ptr, size) : allocate_device_storage(&ptr, size, true);
             if (error == cudaErrorMemoryAllocation) {
                 // Not the generic CUDA error report: "code=2(cudaErrorMemoryAllocation)
                 // cudaMallocHost" does not say how much was asked for, and the
@@ -269,9 +286,11 @@ void* raw_allocate(int device, BackendMemoryKind kind, size_t size) {
             check(error, pinned ? "cudaMallocHost(&ptr, size)" : "cudaMallocManaged(&ptr, size)",
                   __FILE__, __LINE__);
         } else {
-            auto error = cudaMalloc(&ptr, size);
+            auto error = allocate_device_storage(&ptr, size, false);
             if (error != cudaSuccess) {
                 cudaGetLastError();
+                if (error != cudaErrorMemoryAllocation)
+                    check(error, "cudaMalloc(&ptr, size)", __FILE__, __LINE__);
                 if (!cuda_device_allocator_managed_fallback) {
                     // "cudaMalloc failed" on its own tells the reader nothing
                     // they can act on: not how much was asked for, not how much
@@ -306,7 +325,7 @@ void* raw_allocate(int device, BackendMemoryKind kind, size_t size) {
                 }
                 LOGw << "Unable to alloc cuda device memory for size" << size
                      << ", falling back to cudaMallocManaged";
-                checkCudaErrors(cudaMallocManaged(&ptr, size));
+                checkCudaErrors(allocate_device_storage(&ptr, size, true));
             }
         }
         return ptr;
@@ -383,28 +402,83 @@ static inline bool capturing() {
     return status != cudaStreamCaptureStatusNone;
 }
 
-bool graph_capture_begin(int device) {
+// Torch can start capture on a user stream while Jittor kernels still
+// submit to the native per-thread stream. CUDA captures events on both
+// streams as dependencies when both forks belong to the same graph.
+struct CaptureStreams {
+    cudaStream_t origin = cudaStreamPerThread;
+    cudaEvent_t fork = nullptr;
+    cudaEvent_t join = nullptr;
+
+    cudaError_t prepare(cudaStream_t stream) {
+        origin = stream;
+        if (origin == cudaStreamPerThread) return cudaSuccess;
+        auto status = cudaEventCreateWithFlags(&fork, cudaEventDisableTiming);
+        if (status == cudaSuccess)
+            status = cudaEventCreateWithFlags(&join, cudaEventDisableTiming);
+        return status;
+    }
+
+    void clear() {
+        if (fork) cudaEventDestroy(fork);
+        if (join) cudaEventDestroy(join);
+        fork = join = nullptr;
+        origin = cudaStreamPerThread;
+    }
+
+    cudaError_t begin_compute() const {
+        if (!fork) return cudaSuccess;
+        auto status = cudaEventRecord(fork, origin);
+        return status == cudaSuccess ? cudaStreamWaitEvent(cudaStreamPerThread, fork, 0) : status;
+    }
+
+    cudaError_t end_compute() const {
+        if (!join) return cudaSuccess;
+        auto status = cudaEventRecord(join, cudaStreamPerThread);
+        return status == cudaSuccess ? cudaStreamWaitEvent(origin, join, 0) : status;
+    }
+};
+
+static thread_local CaptureStreams capture_streams;
+
+bool graph_capture_begin(int device, GraphCaptureMode mode) {
     return on_device(device, [&]() -> bool {
         cudaGetLastError();
         // Relaxed: a pool that has to grow mid-recording calls cudaMalloc,
         // which the stricter modes refuse. The block is ordinary memory and
         // the recording holds it until the graph is released.
-        const auto status = cudaStreamBeginCapture(cudaStreamPerThread,
-                                                   cudaStreamCaptureModeRelaxed);
-        if (status != cudaSuccess) {
-            cudaGetLastError();
-            LOGvv << "graph capture could not start:" << cudaGetErrorString(status);
-            return false;
+        auto capture_mode = cudaStreamCaptureModeRelaxed;
+        if (mode == GraphCaptureMode::Global) capture_mode = cudaStreamCaptureModeGlobal;
+        if (mode == GraphCaptureMode::ThreadLocal) capture_mode = cudaStreamCaptureModeThreadLocal;
+        const auto requested = mode == GraphCaptureMode::BackendDefault
+            ? 0 : cuda_user_stream_get_current(device);
+        auto status = capture_streams.prepare(requested
+            ? reinterpret_cast<cudaStream_t>(requested) : cudaStreamPerThread);
+        if (status == cudaSuccess)
+            status = cudaStreamBeginCapture(capture_streams.origin, capture_mode);
+        if (status == cudaSuccess) {
+            status = capture_streams.begin_compute();
+            if (status == cudaSuccess) return true;
+            cudaGraph_t aborted = nullptr;
+            cudaStreamEndCapture(capture_streams.origin, &aborted);
+            if (aborted) cudaGraphDestroy(aborted);
         }
-        return true;
+        capture_streams.clear();
+        cudaGetLastError();
+        LOGvv << "graph capture could not start:" << cudaGetErrorString(status);
+        return false;
     });
 }
 
 void* graph_capture_end(int device) {
     return on_device(device, [&]() -> void* {
         cudaGraph_t graph = nullptr;
-        auto status = cudaStreamEndCapture(cudaStreamPerThread, &graph);
+        const auto join_status = capture_streams.end_compute();
+        auto status = cudaStreamEndCapture(capture_streams.origin, &graph);
+        capture_streams.clear();
+        if (join_status != cudaSuccess && status == cudaSuccess) status = join_status;
         if (status != cudaSuccess || !graph) {
+            if (graph) cudaGraphDestroy(graph);
             cudaGetLastError();
             string reason = string("CUDA graph capture failed: ") + cudaGetErrorString(status);
             if (status == cudaErrorStreamCaptureUnsupported

@@ -1,4 +1,4 @@
-"""Strict single-graph compilation for a static CPU inference subset."""
+"""Strict single-graph compilation for a static inference subset."""
 
 import dis
 import functools
@@ -547,14 +547,17 @@ def compile_static_callable(function, backend, *, guard_filter=None):
         values = tuple(bound.arguments.values())
         if not values or any(
                 type(value) is not torch.Tensor
-                or value.device.type != "cpu"
+                or value.device.type not in ("cpu", "cuda")
                 or value.dtype != torch.float32 or value.requires_grad
                 or value.ndim == 0 or not value.numel()
                 or not value.is_contiguous() or value.storage_offset() != 0
                 for value in values):
             raise RuntimeError(
-                "Jittor callable fullgraph requires nonempty contiguous CPU "
+                "Jittor callable fullgraph requires nonempty contiguous CPU or CUDA "
                 "float32 tensors without gradients or storage offsets")
+        device = values[0].device
+        if any(value.device != device for value in values[1:]):
+            raise RuntimeError("Jittor callable fullgraph requires all inputs on the same device")
         shape = tuple(values[0].shape)
         if any(tuple(value.shape) != shape for value in values[1:]):
             raise RuntimeError("Jittor callable fullgraph requires matching input shapes")
@@ -566,8 +569,9 @@ def compile_static_callable(function, backend, *, guard_filter=None):
                 cached, generation = cache.result, cache.generation
             needs_compile = cached is None
             if cached is not None:
-                compiled_graph, input_shape, active_guards = cached
-                needs_compile = any(not guard.matches(values) for guard in active_guards)
+                compiled_graph, input_shape, compiled_device, active_guards = cached
+                needs_compile = (device != compiled_device
+                                 or any(not guard.matches(values) for guard in active_guards))
                 if not needs_compile and shape != input_shape:
                     if guard_filter is not None:
                         raise AssertionError(f"Static callable artifact expected input shape {input_shape}, got {shape}")
@@ -592,7 +596,7 @@ def compile_static_callable(function, backend, *, guard_filter=None):
                     raise TypeError("A callable torch.compile backend must return a callable")
                 with _CALLABLE_CACHE_LOCK:
                     if cache.generation == generation:
-                        cache.result = (compiled_graph, shape, active_guards)
+                        cache.result = (compiled_graph, shape, device, active_guards)
 
         outputs = compiled_graph(*values)
         if not isinstance(outputs, tuple) or len(outputs) != 1 or not isinstance(outputs[0], torch.Tensor):
