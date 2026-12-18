@@ -47,6 +47,34 @@ class TestTorchvisionFacade(unittest.TestCase):
                 self.assertEqual(float(padded[1].sum().item()), 0.0)
 
 
+    def test_uint8_cpu_resize_honors_antialias(self):
+        row = np.arange(42, dtype=np.int32).reshape(1, 6, 7)
+        image = torch.tensor((row ** 2 * 17 + 11) % 256, dtype=torch.uint8, device="cpu")
+        # Frozen torchvision 0.28 CPU uint8 outputs for an unchanged input.
+        expected = {
+            F.InterpolationMode.BILINEAR: [
+                [35, 44, 76, 134, 105, 70, 157, 95],
+                [43, 147, 85, 77, 100, 95, 88, 122],
+                [57, 116, 106, 110, 111, 118, 162, 151],
+                [73, 97, 190, 231, 136, 34, 101, 185],
+            ],
+            F.InterpolationMode.BICUBIC: [
+                [36, 33, 72, 153, 105, 53, 174, 90],
+                [39, 166, 77, 62, 105, 96, 75, 120],
+                [54, 123, 103, 106, 109, 121, 174, 152],
+                [72, 91, 204, 254, 137, 3, 97, 191],
+            ],
+        }
+        for mode, pixels in expected.items():
+            with self.subTest(mode=mode):
+                resized = F.resize(image, (4, 8), mode, antialias=True)
+                unfiltered = F.resize(image, (4, 8), mode, antialias=False)
+                self.assertEqual(resized.dtype, torch.uint8)
+                self.assertEqual(resized.device.type, "cpu")
+                np.testing.assert_array_equal(resized.numpy(), np.array([pixels], dtype=np.uint8))
+                self.assertFalse(np.array_equal(resized.numpy(), unfiltered.numpy()))
+
+
     def test_color_jitter_pil_and_tensor(self):
         from PIL import Image
         from torchvision.transforms import ColorJitter, Compose, ToTensor

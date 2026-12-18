@@ -5,6 +5,7 @@ probes succeed, but common image transforms, image saving and classification
 models are backed by real Jittor implementations.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._runtime.dispatch import dispatch_context as _dispatch_context
 import sys, types, importlib.abc, importlib.machinery
 import functools
 __version__ = "2.11.0"
@@ -143,16 +144,22 @@ def _resize(img, size, interpolation="bilinear", antialias=True, **k):
     else:
         x = img.reshape((-1, original_shape[-3], original_shape[-2], original_shape[-1]))
     was_uint8 = "uint8" in _jittor_dtype_name(x.dtype)
-    xf = x.float32()
     align = False if mode in ("bilinear", "bicubic") else None
-    try:
-        y = _nn.interpolate(xf, size=(nh, nw), mode=mode,
-                            align_corners=align) if align is not None \
-            else _nn.interpolate(xf, size=(nh, nw), mode=mode)
-    except Exception:
-        y = _nn.interpolate(xf, size=(nh, nw), mode="bilinear", align_corners=False)
-    if was_uint8:
-        y = y.round().clamp(0, 255).uint8()
+    if antialias and was_uint8 and align is not None and _dispatch_context(x).backend == "cpu":
+        from jittor.nn.functional.interpolation import _interpolate_antialiased
+
+        # The CPU byte kernel rounds and saturates each resampling pass.
+        y = _interpolate_antialiased(x, (nh, nw), None, mode, False, None)
+    else:
+        xf = x.float32()
+        try:
+            y = _nn.interpolate(xf, size=(nh, nw), mode=mode,
+                                align_corners=align) if align is not None \
+                else _nn.interpolate(xf, size=(nh, nw), mode=mode)
+        except Exception:
+            y = _nn.interpolate(xf, size=(nh, nw), mode="bilinear", align_corners=False)
+        if was_uint8:
+            y = y.round().clamp(0, 255).uint8()
     if img.ndim == 3:
         return y.squeeze(0)
     return y.reshape(original_shape[:-2] + (nh, nw))
