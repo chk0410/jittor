@@ -1418,6 +1418,22 @@ def install(ctx):
     register_fidelity(
         "torch._inductor.compile_fx.compile_fx", _compile_fx.compile_fx,
         Fidelity.APPROXIMATE, "Compiles checked static CPU FX arithmetic to a local executable.")
+    _inductor_runtime = _types2.ModuleType("torch._inductor.runtime")
+    _inductor_runtime.__path__ = []
+    _triton_heuristics = _types2.ModuleType(_inductor_runtime.__name__ + ".triton_heuristics")
+
+    def _load_triton_heuristics_attribute(name):
+        if name == "CachingAutotuner":
+            from ...triton.persistent_launcher import CachingAutotuner
+
+            return CachingAutotuner
+        raise AttributeError(name)
+
+    _triton_heuristics.__getattr__ = _load_triton_heuristics_attribute
+    _inductor_runtime.triton_heuristics = _triton_heuristics
+    _inductor.runtime = _inductor_runtime
+    _modules[_inductor_runtime.__name__] = _inductor_runtime
+    _modules[_triton_heuristics.__name__] = _triton_heuristics
     g._inductor = _inductor
     _guards = PermissiveModule("torch._guards")
     _guards.TracingContext = legacy_fx_compiler.TracingContext

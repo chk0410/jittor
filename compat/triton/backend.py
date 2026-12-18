@@ -44,6 +44,8 @@ import ctypes
 import os
 import threading
 import time
+from contextvars import ContextVar
+
 from ..diagnostics import EXPECTED, swallowed
 from .argument_binding import bind_arguments
 from .batch import current_batch
@@ -1279,6 +1281,58 @@ def _make_ast_source(ASTSource, jitfn, signature, constants, aligned=()):
             type(last).__name__ if last else "?", last))
 
 
+def _compile_target(jitfn, signature, constants, options, arch, aligned):
+    """Compile for an explicit CUDA target, without querying a device."""
+    triton = real_triton()
+    if triton is None:
+        raise JittorTritonError("A real Triton compiler is required")
+    from triton.compiler import ASTSource
+    from triton.backends.compiler import GPUTarget
+    target = GPUTarget("cuda", arch, 32)
+    try:
+        src = _make_ast_source(ASTSource, jitfn, signature, constants, aligned)
+        compiled = triton.compile(src, target=target,
+                                  options=dict(options) if options else None)
+    except Exception as e:
+        raise JittorTritonError(
+            "upstream triton failed to compile kernel %r: %s: %s" % (
+                getattr(jitfn, "__name__", "?"), type(e).__name__, e)) from e
+    md = compiled.metadata
+    name = md.name
+    ptx = compiled.asm.get("ptx", "")
+    return {
+        # The key uses id(jitfn). Keep that identity alive while this entry
+        # is reusable: otherwise a collected JITFunction's address can be
+        # reused by a different kernel with the same argument signature,
+        # silently launching the first kernel's cubin for the second one.
+        "_kernel_owner": jitfn,
+        "compiled": compiled,
+        "cubin": compiled.asm["cubin"],
+        "name": name,
+        "num_warps": int(md.num_warps),
+        "shared": int(getattr(md, "shared", 0) or 0),
+        "scratch": int(getattr(md, "global_scratch_size", 0) or 0),
+        "scratch_align": int(getattr(md, "global_scratch_align", 1) or 1),
+        # Which scratch pointers this triton version appends to the kernel's
+        # parameter list -- presence of the metadata field is the signal, not
+        # the size: a zero-size scratch is still a declared (null) parameter.
+        # 3.2 has neither field, 3.7 has both.
+        "has_scratch": hasattr(md, "global_scratch_size"),
+        "profile_scratch": int(getattr(md, "profile_scratch_size", 0) or 0),
+        "profile_scratch_align": int(
+            getattr(md, "profile_scratch_align", 1) or 1),
+        "has_profile_scratch": hasattr(md, "profile_scratch_size"),
+        "launch_cooperative_grid": bool(getattr(md, "launch_cooperative_grid", False)),
+        "launch_pdl": bool(getattr(md, "launch_pdl", False)),
+        "has_tensordesc": bool(getattr(md, "tensordesc_meta", None)),
+        "n_ptx_params": _ptx_param_count(ptx, name),
+        "ttir": compiled.asm.get("ttir", ""),
+    }
+
+
+_persistent_compilation = ContextVar("jittor_persistent_triton", default=None)
+
+
 def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
     """Compile (cached) and return a dict with cubin/name/launch metadata.
 
@@ -1313,6 +1367,9 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
         return (type(v), v)
 
     drv = _Driver.get(device)
+    artifact = _persistent_compilation.get()
+    if artifact is not None and artifact[0] is jitfn:
+        return artifact[1]._for_launch(signature, constants, options, drv.arch)
     const_items = tuple(sorted((k, _const_key(v)) for k, v in constants.items()))
     opt_items = tuple(sorted((k, _const_key(v)) for k, v in (options or {}).items()))
     key = (id(jitfn), tuple(sorted(signature.items())),
@@ -1325,49 +1382,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
         cached = _COMPILE_CACHE.get(key)
         if cached is not None:
             return cached
-        triton = real_triton()
-        from triton.compiler import ASTSource
-        from triton.backends.compiler import GPUTarget
-        target = GPUTarget("cuda", drv.arch, 32)
-        try:
-            src = _make_ast_source(ASTSource, jitfn, signature, constants, aligned)
-            compiled = triton.compile(src, target=target,
-                                      options=dict(options) if options else None)
-        except Exception as e:
-            raise JittorTritonError(
-                "upstream triton failed to compile kernel %r: %s: %s" % (
-                    getattr(jitfn, "__name__", "?"), type(e).__name__, e)) from e
-        md = compiled.metadata
-        name = md.name
-        ptx = compiled.asm.get("ptx", "")
-        info = {
-            # The key uses id(jitfn). Keep that identity alive while this entry
-            # is reusable: otherwise a collected JITFunction's address can be
-            # reused by a different kernel with the same argument signature,
-            # silently launching the first kernel's cubin for the second one.
-            "_kernel_owner": jitfn,
-            "compiled": compiled,
-            "cubin": compiled.asm["cubin"],
-            "name": name,
-            "num_warps": int(md.num_warps),
-            "shared": int(getattr(md, "shared", 0) or 0),
-            "scratch": int(getattr(md, "global_scratch_size", 0) or 0),
-            "scratch_align": int(getattr(md, "global_scratch_align", 1) or 1),
-            # Which scratch pointers this triton version appends to the kernel's
-            # parameter list -- presence of the metadata field is the signal, not
-            # the size: a zero-size scratch is still a declared (null) parameter.
-            # 3.2 has neither field, 3.7 has both.
-            "has_scratch": hasattr(md, "global_scratch_size"),
-            "profile_scratch": int(getattr(md, "profile_scratch_size", 0) or 0),
-            "profile_scratch_align": int(
-                getattr(md, "profile_scratch_align", 1) or 1),
-            "has_profile_scratch": hasattr(md, "profile_scratch_size"),
-            "launch_cooperative_grid": bool(getattr(md, "launch_cooperative_grid", False)),
-            "launch_pdl": bool(getattr(md, "launch_pdl", False)),
-            "has_tensordesc": bool(getattr(md, "tensordesc_meta", None)),
-            "n_ptx_params": _ptx_param_count(ptx, name),
-            "ttir": compiled.asm.get("ttir", ""),
-        }
+        info = _compile_target(jitfn, signature, constants, options, drv.arch, aligned)
         _COMPILE_CACHE[key] = info
         return info
 
